@@ -19,7 +19,9 @@
  * Every registered single-char command carries a Ser3Access tag (see
  * SingleCharCommands.h). Only commands tagged SER3_ALLOWED run on this port;
  * everything else is rejected with a structured error. The intent is that the
- * backchannel can NEVER change system state or block:
+ * backchannel never makes, removes or reroutes a connection, never changes a
+ * setting and never blocks; three verbs switch a stream of lines to this port
+ * on and off (:oled:stream, :padgate, :watch):
  *
  *   SER3_ALLOWED        fast, non-blocking, read-only status query  -> RUN
  *   SER3_INTERACTIVE    enters a mode / waits for more input         -> BLOCK
@@ -72,7 +74,7 @@
  * one source of truth feeding :cmds, :help, dispatch, and the :every min_us.
  *
  * ---------------------------------------------------------------------------
- *  VERBS  (all read-only; see usbSer3_dispatchVerb / :cmds "verbs" array)
+ *  VERBS  (none changes a connection or a setting; see usbSer3_dispatchVerb / :cmds "verbs" array)
  * ---------------------------------------------------------------------------
  *   :cmds                 allowed commands + verb list (pretty JSON)
  *   :cmds_all             every registered command with its access tag
@@ -87,6 +89,9 @@
  *   :gen                  routing generation + core 2 idle  gen{<n>,<0|1>}
  *   :paths                bridge array, path table, chip status (b's blocks)
  *                         (Chip Status waits out a sense tap)
+ *   :watch[:<topic>[:on|off]]   lines when a topic changes; topic: routing   changed{routing,<n>}
+ *                         (written at the end of a pass of the port's service, after the inquiries,
+ *                         when the generation moved and core 2 is idle; ended by :off, a reboot, DTR's fall)
  *   :fs                   filesystem walk (f|path|size / d|path lines)
  *   :json[:section]       JSON state (section = power|nets|gpio|overlays)
  *   :yaml :nets :adc :all|:status :slot :config :history :ver

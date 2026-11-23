@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Port-7 routing reads: `:gen`, `:paths`, and `:crossbar` waiting out a sense tap.
+"""Port-7 routing reads: `:gen`, `:paths`, `:crossbar` waiting out a sense tap, and `:watch`.
 
 `:gen` is `gen{<routingGeneration>,<core 2 idle 0|1>}`. `:paths` is `b`'s three
 blocks (Bridge Array, Paths, Chip Status) with no colours and no side effects
 on port 1. `:crossbar` waits for core 2 so a net-scan tap is not in the dump.
+`:watch:routing:on` makes the board write `changed{routing,<n>}` when the
+routing has moved and the board is idle; checks 9 to 14 hold one connection,
+because a close drops DTR and DTR's fall ends a watch.
 
 The bench is snapshotted first and restored in a finally.
 """
@@ -16,10 +19,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jl
 from jl import jl_exec, port1_command, check, finish
-from port7 import port7_command
+from port7 import port7_command, port7_path
 import routing_check as rc
+import serial
 
 GEN = re.compile(r"gen\{(\d+),([01])\}")
+CHANGED = re.compile(r"changed\{routing,(\d+)\}")
+WATCH = re.compile(r'\{"watch":"routing","state":"(on|off)","gen":(\d+)\}')
 
 
 def gen():
@@ -27,12 +33,31 @@ def gen():
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
 
-def scan_setting(cfg):
-    """net_currents in [measurement] of a config text: True (on), False (off),
-    or None when it cannot be read. "1"/"0" and "true"/"false" are all sane
+def session():
+    """One held connection to port 7. port7_command opens and closes the port at every call,
+    and a close ends a watch."""
+    return serial.Serial(port7_path(), 115200, timeout=0.2)
+
+
+def ask(ser, cmd, seconds):
+    """Send cmd (nothing when "") on a held session and return what came within seconds.
+    The input is not cleared first: a line that arrived unasked is kept and seen."""
+    if cmd:
+        ser.write(cmd.encode())
+        ser.flush()
+    t0 = time.time()
+    buf = b""
+    while time.time() - t0 < seconds:
+        buf += ser.read(4096)
+    return buf.decode(errors="replace")
+
+
+def scan_setting(cfg, section="measurement", key="net_currents"):
+    """A key of a config text (net_currents in [measurement] unless said): True (on),
+    False (off), or None when it cannot be read. "1"/"0" and "true"/"false" are all sane
     values (test_config.py); a value that is neither is not read as off."""
-    m = re.search(r"\[measurement\](.*?)(?=\n\[|\Z)", cfg or "", re.S)
-    m2 = re.search(r"(?m)^\s*net_currents[ \t]*=[ \t]*([^\s;#]+)", m.group(1)) if m else None
+    m = re.search(r"\[" + section + r"\](.*?)(?=\n\[|\Z)", cfg or "", re.S)
+    m2 = re.search(r"(?m)^\s*" + key + r"[ \t]*=[ \t]*([^\s;#]+)", m.group(1)) if m else None
     return {"1": True, "true": True, "0": False, "false": False}.get(m2.group(1).lower()) if m2 else None
 
 
@@ -105,7 +130,6 @@ try:
 
     # 6. port 1 hears nothing from the three calls. First a baseline: port 1 read for as long as the 20 rounds
     # take (3 calls of 0.3 s each), with no port 7 traffic, so a print the firmware makes by itself is told apart
-    import serial
     with serial.Serial(jl.port1_path(), 115200, timeout=0.05) as ser:
         ser.reset_input_buffer()
         quiet, t0 = 0, time.time()
@@ -145,6 +169,83 @@ try:
             if any(59 in (xs + ys) for xs, ys in cs.values()):
                 seen += 1
         check(seen == 0, f"net 59 in none of 100 :paths replies' Chip Status ({seen} showed it)")
+
+    # 9 to 14: the watch, on one held session. Check 4 left the bridge 1 to 2 in place, so it is
+    # taken out first: check 11's connect(1, 2) must make a new bridge
+    jl_exec("disconnect(1, 2)")
+    time.sleep(1.0)
+    s = session()
+    try:
+        s.reset_input_buffer()
+
+        # 9. the list, an unknown topic, a usage error
+        r = ask(s, ":watch\n", 0.5)
+        check('{"watches":{"routing":"off"}}' in r, f":watch answers the routing watch off ({r!r})")
+        r = ask(s, ":watch:taps:on\n", 0.5)
+        check('"error":"unknown_topic"' in r and '"topics":["routing"]' in r,
+              f":watch:taps:on answers unknown_topic with the topics ({r!r})")
+        r = ask(s, ":watch:routing:maybe\n", 0.5)
+        check('"error":"watch_usage"' in r, f":watch:routing:maybe answers watch_usage ({r!r})")
+
+        # 10. on: acknowledged at the generation :gen gives, and a still board says nothing
+        g = GEN.search(ask(s, ":gen\n", 0.4))
+        r = ask(s, ":watch:routing:on\n", 0.5)
+        w = WATCH.search(r)
+        check(g is not None and w is not None and w.group(1) == "on" and w.group(2) == g.group(1),
+              f":watch:routing:on answers state on at :gen's generation ({r!r}, gen {g and g.group(1)})")
+        N = int(w.group(2)) if w else None
+        r = ask(s, "", 20.0)
+        check("changed{" not in r, f"no changed{{}} line in 20 s on a still board ({r!r})")
+
+        # 11. one line for a connect, at the new generation, and one for three connects
+        jl_exec("connect(1, 2)")
+        r = ask(s, "", 2.0)
+        ms = CHANGED.findall(r)
+        check(len(ms) == 1 and int(ms[0]) != N, f"one changed{{routing,M}} within 2 s of connect(1, 2), M not {N} ({r!r})")
+        M = ms[0] if ms else None
+        r = ask(s, ":gen\n", 0.4)
+        check(f"gen{{{M},1}}" in r, f":gen right after answers gen{{{M},1}} ({r!r})")
+        jl_exec("connect(3, 4)\nconnect(5, 6)\nconnect(7, 8)")
+        r = ask(s, "", 2.0)
+        check(len(CHANGED.findall(r)) == 1, f"three connects in one exec bring one changed{{}} line ({r!r})")
+
+        # 12. no line inside a capture: it comes after cap_end. Nothing is written to port 7 meanwhile,
+        # since any byte in stops a capture
+        s.write(b":every:100ms:10:gen\n")
+        s.flush()
+        time.sleep(0.5)
+        jl_exec("connect(9, 10)")
+        r = ask(s, "", 3.0)
+        e = r.find("cap_end")
+        check(e >= 0, f":every:100ms:10:gen ends with cap_end ({r!r})")
+        check(e >= 0 and "changed{" not in r[:e], f"no changed{{}} line before cap_end ({r!r})")
+        check(e >= 0 and len(CHANGED.findall(r[e:])) == 1, f"one changed{{}} line after cap_end ({r!r})")
+
+        # 13. off: acknowledged and silent; :stop leaves a watch on
+        r = ask(s, ":watch:routing:off\n", 0.5)
+        w = WATCH.search(r)
+        check(w is not None and w.group(1) == "off", f":watch:routing:off answers state off ({r!r})")
+        jl_exec("connect(11, 12)")
+        r = ask(s, "", 2.0)
+        check("changed{" not in r, f"no changed{{}} line after a connect with the watch off ({r!r})")
+        ask(s, ":watch:routing:on\n", 0.5)
+        ask(s, ":stop\n", 0.5)
+        r = ask(s, ":watch\n", 0.5)
+        check('{"watches":{"routing":"on"}}' in r, f":stop leaves the watch on ({r!r})")
+
+        # 14. a close ends the watch (DTR fell), unless DTR is ignored
+        if scan_setting(jl.device_text("/config.txt"), "usb_cdc", "ignore_dtr"):
+            print("  SKIP check 14: usb_cdc.ignore_dtr is set in /config.txt")
+        else:
+            s.close()
+            time.sleep(0.5)   # a pass of the port's service sees DTR low
+            s = session()
+            r = ask(s, ":watch\n", 0.5)
+            check('{"watches":{"routing":"off"}}' in r, f"a new session finds the watch off after a close ({r!r})")
+    finally:
+        if s.is_open:
+            ask(s, ":watch:routing:off\n", 0.3)   # a close does not end it when DTR is ignored
+        s.close()
 finally:
     if snapshot is not None:
         restored, err = jl.guarded(jl.board_state_restore, snapshot)

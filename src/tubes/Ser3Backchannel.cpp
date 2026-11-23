@@ -48,6 +48,7 @@
 #include "Probing.h"
 #include "RouteSafety.h"
 #include "CoreMailbox.h"
+#include "Ser3Rules.h"
 
 // ============================================================================
 // USBSer3 Backchannel - Machine-Parseable Commands
@@ -100,6 +101,7 @@ static Ser3Verb usbSer3_verbs[] = {
     { "adc",       "ADC voltages + INA current",                   "",               "json",                          ":adc",             4000 },
     { "padraw",    "Pad-sense ADC5 raw ring history (448 x 12-bit hex)", "",         "padraw{end:<sweep>,n:448,pos:<sw>,v:<hex3...>}", ":padraw", 2000 },
     { "padgate",   "Stream probe decode-gate diagnostics here",    "on|off",         "accepted/finger/phantom lines", ":padgate:on",     0 },
+    { "watch",     "Lines when a topic changes (topic: routing)",  "[<topic>[:on|off]]", "{watch:..} then changed{routing,<n>} lines", ":watch:routing:on", 0 },
     { "all",       "Full status (version+adc+current+gpio+nets+power)", "",          "json",                          ":all",             9000 },
     { "status",    "Alias of all",                                 "",               "json",                          ":status",          9000 },
     { "slot",      "Active slot query",                            "",               "slot info",                     ":slot",            30 },
@@ -752,6 +754,58 @@ static void usbSer3_setVerbMinUs(const String& verb, uint32_t us) {
 }
 
 // ----------------------------------------------------------------------------
+// :watch - a changed{routing,<n>} line when the routing has moved and the board is idle
+// ----------------------------------------------------------------------------
+static bool     usbSer3_watchOn[SER3_WATCH_NTOPICS] = { false };   // off at boot
+static uint32_t usbSer3_watchTold = 0;       // the routing generation last acknowledged or sent
+static bool     usbSer3_dtrWas = false;
+
+static void usbSer3_watch(Stream* out, const String& rest) {
+    String r = rest; r.trim(); r.toLowerCase();
+    int topic = -1;
+    switch (ser3WatchParse(r.c_str(), &topic)) {
+        case SER3_WATCH_LIST:
+            out->printf("{\"watches\":{\"routing\":\"%s\"}}\r\n", usbSer3_watchOn[0] ? "on" : "off");
+            return;
+        case SER3_WATCH_UNKNOWN_TOPIC: {
+            int c = r.indexOf(':');
+            out->print("{\"error\":\"unknown_topic\",\"topic\":");
+            usbSer3_jsonStr(out, (c < 0 ? r : r.substring(0, c)).c_str());
+            out->print(",\"topics\":[\"routing\"]}\r\n");
+            return;
+        }
+        case SER3_WATCH_USAGE:
+            out->print("{\"error\":\"watch_usage\",\"fmt\":\":watch:<topic>:on|off\",\"topics\":[\"routing\"]}\r\n");
+            return;
+        case SER3_WATCH_ON:
+            usbSer3_watchOn[topic] = true;
+            usbSer3_watchTold = routingGeneration;   // told from here on, also when it was on already
+            break;
+        case SER3_WATCH_OFF:
+            usbSer3_watchOn[topic] = false;
+            break;
+        case SER3_WATCH_STATE:
+            break;
+    }
+    out->printf("{\"watch\":\"%s\",\"state\":\"%s\",\"gen\":%lu}\r\n", SER3_WATCH_TOPICS[topic],
+                usbSer3_watchOn[topic] ? "on" : "off", (unsigned long)routingGeneration);
+}
+
+// The end of every pass of the port's service: after the inquiries, so never inside a reply
+// and never between an echo and its reply.
+static void usbSer3_watchTick(void) {
+    bool dtr = (tud_cdc_n_get_line_state(3) & 0x01) != 0;   // the line itself; USBSer3.dtr() is faked under ignore_dtr
+    if (usbSer3_dtrWas && !dtr) usbSer3_watchOn[0] = false; // the host closed the port
+    usbSer3_dtrWas = dtr;
+    if (!usbSer3_watchOn[0]) return;                        // off: two reads a pass and no more
+    uint32_t gen = routingGeneration;
+    if (!ser3WatchDue(usbSer3_watchOn[0], gen, usbSer3_watchTold, core1req::allIdle(), USBSer3.availableForWrite())) return;
+    USBSer3.printf("changed{routing,%lu}\r\n", (unsigned long)gen);
+    USBSer3.flush();
+    usbSer3_watchTold = gen;
+}
+
+// ----------------------------------------------------------------------------
 // Leaf verb dispatch (single read-only query). No :every / :repeat / :bench
 // here (those are handled by the caller to avoid recursion). `out` lets bench
 // route output to a NullStream.
@@ -856,6 +910,8 @@ static void usbSer3_dispatchVerb(Stream* out, const String& verb) {
         String rl = rest; rl.toLowerCase();
         debugProbing = rl.startsWith("on") ? 2 : 0;
         out->printf("{\"padgate\":\"%s\"}\r\n", debugProbing == 2 ? "on" : "off");
+    } else if (head == "watch") {
+        usbSer3_watch(out, rest);
     } else if (head == "all" || head == "status") {
         usbSer3_sendAllStatus(out);
     } else if (head == "slot") {
@@ -1311,4 +1367,5 @@ void SingleCharCommands::serviceUSBSer3() {
         Jerial.clearCurrentResponseTarget();
         USBSer3.flush();
     }
+    usbSer3_watchTick();
 }
