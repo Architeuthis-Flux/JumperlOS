@@ -385,17 +385,21 @@ static void usbSer3_sendGen(Stream* out) {
     out->printf("gen{%lu,%d}\r\n", (unsigned long)routingGeneration, core1req::allIdle() ? 1 : 0);
 }
 
+static bool     usbSer3_inService = false;    // either entry is in a pass: the other returns at once
+static bool     usbSer3_modal = false;        // this pass came from probe mode or a menu
+static uint32_t usbSer3_lastNormalMs = 0;     // when the main loop's entry last ran
+
 static void usbSer3_sendPaths(Stream* out) {
     bool was = disableTerminalColors;
     disableTerminalColors = true;      // changeTerminalColor ignores its stream and writes to port 1
     ChipLedger led;
     for (int i = 0; i < 4; i++) {          // as :crossbar: a tap claims lanes as net 59 for about 1 ms, core2busy up
-        waitCore2();
+        if (!usbSer3_modal) waitCore2();   // the scan does not tap in probe mode or a menu
         for (int c = 0; c < 12; c++) {
             memcpy(led.x[c], globalState.connections.chipStates[c].xStatus, sizeof(led.x[c]));
             memcpy(led.y[c], globalState.connections.chipStates[c].yStatus, sizeof(led.y[c]));
         }
-        if (!core2busy) break;
+        if (usbSer3_modal || !core2busy) break;
     }
     out->print("\n\rBridge Array\n\r");
     printBridgeArray(out);
@@ -410,9 +414,9 @@ static void usbSer3_sendPaths(Stream* out) {
 static void usbSer3_sendCrossbar(Stream* out) {
     chipXYBitfield snap[12];
     for (int i = 0; i < 4; i++) {      // a sense tap is in the shadow for about 1 ms and raises core2busy
-        waitCore2();
+        if (!usbSer3_modal) waitCore2();   // the scan does not tap in probe mode or a menu
         memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
-        if (!core2busy) break;
+        if (usbSer3_modal || !core2busy) break;
     }
     static char b[16 + 12 * 8 * 4 + 8];
     int len = snprintf(b, sizeof(b), "xbar{12x8:");
@@ -1236,9 +1240,31 @@ static void usbSer3_runInquiry(const String& inq) {
     USBSer3.flush();
 }
 
-void SingleCharCommands::serviceUSBSer3() {
-    static String lastInquiry;
+// The refusal in probe mode and the menus. Its ok list is ser3ModalAnswers' (Ser3Rules.h);
+// test/test_ser3_rules checks the two together.
+static void usbSer3_sendBusy(const char* inq) {
+    USBSer3.print("{\"error\":\"busy\",\"reason\":\"modal\",\"inq\":");
+    usbSer3_jsonStr(&USBSer3, inq);
+    USBSer3.print(",\"ok\":[\"N\",\":nets\",\":ver\",\":gen\",\":paths\",\":crossbar\",\":xbar\",\":watch\",\":stop\"]}\r\n");
+    USBSer3.flush();
+}
 
+// Two entries: the main loop's (Jerial.service, modal false) and Ser3ModalService's in probe
+// mode and the menus (modal true). One flag keeps either from running inside the other. A modal
+// pass stands down while the main loop's entry has run in the last 50 ms (a click menu on the
+// terminal with line buffering on calls it), answers only what ser3ModalAnswers allows, waits
+// 25 ms for a ':' line and skips the tap wait. The loop below has no return: every branch ends
+// in continue, so the flags are always cleared.
+void SingleCharCommands::serviceUSBSer3(bool modal) {
+    static String lastInquiry;
+    if (usbSer3_inService) return;                             // never one pass inside another
+    if (modal) {
+        if (millis() - usbSer3_lastNormalMs < 50) return;      // the main loop's entry is alive here: the port is its
+    } else {
+        usbSer3_lastNormalMs = millis();
+    }
+    usbSer3_inService = true;
+    usbSer3_modal = modal;
     while (USBSer3.available() > 0) {
         char c = (char)USBSer3.read();
 
@@ -1272,15 +1298,20 @@ void SingleCharCommands::serviceUSBSer3() {
 
         if (c == '\r' || c == '\n') continue;   // stray line endings
         if (c < 32 || c >= 127) continue;
+        if (modal && c != ':') {
+            char one[2] = { c, 0 };
+            if (!ser3ModalAnswers(one)) { usbSer3_sendBusy(one); continue; }
+        }
 
         // ':' begins a newline-terminated verb command. This is the ONLY path
         // that blocks waiting for more bytes; single-char commands dispatch
         // instantly below. A bare ':' that times out with no verb shows help.
         if (c == ':') {
             USBSer3.write(':');   // echo the prefix so humans see the full verb
-            String line = usbSer3_readLine();
+            String line = usbSer3_readLine(modal ? 25 : 2000);
             line.trim();
             if (line.length() == 0) {
+                if (modal) continue;          // no help in probe mode or a menu
                 Jerial.setCurrentResponseTarget(&USBSer3);
                 usbSer3_sendHelp(&USBSer3);   // bare ':' -> comprehensive help
                 Jerial.clearCurrentResponseTarget();
@@ -1288,6 +1319,10 @@ void SingleCharCommands::serviceUSBSer3() {
                 continue;
             }
             String low = line; low.toLowerCase();
+            if (modal && !ser3ModalAnswers((String(":") + low).c_str())) {
+                usbSer3_sendBusy((String(":") + line).c_str());
+                continue;
+            }
 
             if (low == "repeat" || low == "r") {
                 if (lastInquiry.length()) usbSer3_runInquiry(lastInquiry);
@@ -1368,4 +1403,6 @@ void SingleCharCommands::serviceUSBSer3() {
         USBSer3.flush();
     }
     usbSer3_watchTick();
+    usbSer3_modal = false;
+    usbSer3_inService = false;
 }

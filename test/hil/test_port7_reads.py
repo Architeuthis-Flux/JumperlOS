@@ -246,6 +246,49 @@ try:
         if s.is_open:
             ask(s, ":watch:routing:off\n", 0.3)   # a close does not end it when DTR is ignored
         s.close()
+
+    # 15. a click menu open on the terminal: :gen is answered within 100 ms, and :every is a capture
+    # (the menu's loop runs the main loop's entry, line buffering on) or busy (it does not). Port 1
+    # is held, as test_click_menu.py does: port1_command adds a newline after K and primes a fresh
+    # connection with one, and a newline is the menu's click. q closes the menu in the finally.
+    p1 = serial.Serial(jl.port1_path(), 115200, timeout=0.05)
+    s = None
+    try:
+        p1.write(b"\n")   # the first byte of a connection is eaten by its init
+        p1.flush()
+        time.sleep(1.0)
+        p1.reset_input_buffer()
+        p1.write(b"K\r")
+        p1.flush()
+        t0, opened = time.time(), b""
+        while time.time() - t0 < 1.5 and b"q close" not in opened:
+            opened += p1.read(4096)
+        check(b"q close" in opened, f"K opens the click menu on port 1 ({opened[-120:]!r})")
+        s = session()
+        s.timeout = 0.005
+        s.reset_input_buffer()
+        s.write(b":gen\n")
+        s.flush()
+        t0, r = time.time(), b""
+        while time.time() - t0 < 0.5 and not GEN.search(r.decode(errors="replace")):
+            r += s.read(4096)
+        took = time.time() - t0
+        check(GEN.search(r.decode(errors="replace")) is not None and took <= 0.1,
+              f":gen in the click menu is answered within 100 ms ({took * 1000:.0f} ms, {r!r})")
+        r = ask(s, ":every:100ms:3:gen\n", 1.0)
+        captured = "cap{" in r and "cap_end" in r
+        busy = '"error":"busy"' in r and '"reason":"modal"' in r
+        check(captured or busy, f":every:100ms:3:gen in the click menu is a capture or busy ({r!r})")
+        print(f"  info: :every in the click menu answered {'a capture' if captured else 'busy' if busy else 'neither'}")
+    finally:
+        if s is not None:
+            s.close()
+        p1.write(b"q")   # leave no menu open and no stray key on the line
+        p1.flush()
+        time.sleep(0.4)
+        p1.write(b"\x15")
+        p1.flush()
+        p1.close()
 finally:
     if snapshot is not None:
         restored, err = jl.guarded(jl.board_state_restore, snapshot)

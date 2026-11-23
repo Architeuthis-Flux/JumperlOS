@@ -46,6 +46,11 @@ int main() {
     const char* seven[] = { "N", ":ver", ":gen", ":paths", ":crossbar", ":watch:routing:on", ":watch:routing:off" };
     for (const char* s : seven) assert(ser3ModalAnswers(s));
 
+    // the ok list of usbSer3_sendBusy (Ser3Backchannel.cpp), word for word: a refusal must not
+    // offer what the port refuses there. Change the two together.
+    const char* ok[] = { "N", ":nets", ":ver", ":gen", ":paths", ":crossbar", ":xbar", ":watch", ":stop" };
+    for (const char* s : ok) assert(ser3ModalAnswers(s));
+
     printf("ser3 rules: ok\n");
     return 0;
 }

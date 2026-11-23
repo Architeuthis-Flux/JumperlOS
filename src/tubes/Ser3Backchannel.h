@@ -35,6 +35,16 @@
  * the persistent board-LED stream toggle `R`, ...) MUST be tagged explicitly
  * SER3_MODIFIES_STATE in initializeCommands(). When in doubt, tag it.
  *
+ * In probe mode and the menus (V5 only) the main loop does not run, and
+ * Ser3ModalService answers the port from the modal loops' inner set. There it
+ * answers N, :nets, :ver, :gen, :paths, :crossbar, :xbar, :watch... and :stop,
+ * and refuses everything else, :every, :bench and :repeat among it, with
+ * {"error":"busy","reason":"modal","inq":...,"ok":[...]}. A ':' line is waited
+ * for 25 ms there, not 2 s, and a bare ':' shows no help. A click menu shown on
+ * the terminal with line buffering on runs the main loop's entry itself, and
+ * there every verb is answered as usual. In an app or a running script the
+ * port is silent, as before. On the OG nothing changed.
+ *
  * ===========================================================================
  *  WIRE PROTOCOL  (hybrid: instant single-char + ':' verbs)
  * ===========================================================================

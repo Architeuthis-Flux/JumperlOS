@@ -580,6 +580,7 @@ void setup( ) {
         jOS.registerService( &measureModeService ); // HIGH - measure-position readings
         jOS.registerService( &probeSwitch );      // NORMAL - switch position (500 ms self-gated) + infraServiceTick()
         jOS.registerService( &probePads );        // LOW - expensive ADC pad reading (50 ms self-gated)
+        jOS.registerService( &ser3ModalService ); // NORMAL, 5 ms, inner set - port 7 in probe mode and the menus (a short list of reads; see Ser3Backchannel.h)
     }
 
     jOS.registerService( &mpRemoteService ); // CRITICAL - mpremote/ViperIDE raw REPL on USBSer2; inner set

@@ -47,6 +47,7 @@ AsyncPassthroughService& asyncPassthroughService = AsyncPassthroughService::getI
 TinyUSBService& tinyUSBService = TinyUSBService::getInstance();
 PortHousekeepingService& portHousekeepingService = PortHousekeepingService::getInstance();
 LedDumpService& ledDumpService = LedDumpService::getInstance();
+Ser3ModalService& ser3ModalService = Ser3ModalService::getInstance();
 USBPeriodicService& usbPeriodicService = USBPeriodicService::getInstance();
 OLEDService& oledService = OLEDService::getInstance();
 OledGuiService& oledGuiService = OledGuiService::getInstance();
@@ -721,6 +722,19 @@ ServiceStatus LedDumpService::service() {
         dumpLEDTimer = millis();
         lastStatus = ServiceStatus::BUSY;
     }
+    return lastStatus;
+}
+
+// Ser3ModalService - port 7 in probe mode and the menus
+Ser3ModalService& Ser3ModalService::getInstance() {
+    static Ser3ModalService inst;
+    return inst;
+}
+
+ServiceStatus Ser3ModalService::service() {
+    lastStatus = ServiceStatus::IDLE;
+    if ( probeActive == 0 && inClickMenu == 0 && inPadMenu == 0 ) return lastStatus;   // elsewhere the main loop answers, or nobody does, as before
+    singleCharCommands.serviceUSBSer3( true );
     return lastStatus;
 }
 

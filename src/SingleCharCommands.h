@@ -217,8 +217,10 @@ public:
      * Handles machine-parseable special commands (A, V, G, N, K),
      * gates out blocking/interactive commands, and dispatches
      * non-blocking commands with output routed back to USBSer3.
+     * modal: called from Ser3ModalService in probe mode or a menu, where only a
+     * short list of reads is answered (see Ser3Backchannel.h).
      */
-    void serviceUSBSer3();
+    void serviceUSBSer3(bool modal = false);
     
 private:
     Command commands[MAX_COMMANDS];

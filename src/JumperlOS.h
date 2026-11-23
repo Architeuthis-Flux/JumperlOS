@@ -569,6 +569,30 @@ private:
 };
 
 /**
+ * @brief Port 7 in probe mode and the menus. The main loop's call of
+ * serviceUSBSer3() does not run while probe mode or a click or pad menu owns
+ * core 0, so this inner-set service calls it with modal = true there: a short
+ * list of reads is answered and the rest refused as busy (Ser3Backchannel.h).
+ * Anywhere else it does nothing. Registered on a V5 only.
+ */
+class Ser3ModalService : public Service {
+public:
+    static Ser3ModalService& getInstance();
+    Ser3ModalService(const Ser3ModalService&) = delete;
+    Ser3ModalService& operator=(const Ser3ModalService&) = delete;
+
+    ServiceStatus service() override;
+    const char* getName() const override { return "Ser3Modal"; }
+    ServicePriority getPriority() const override { return ServicePriority::NORMAL; }
+    bool inInnerSet() const override { return true; }
+    uint32_t periodUs() const override { return 5000; }
+
+private:
+    Ser3ModalService() = default;
+    ~Ser3ModalService() = default;
+};
+
+/**
  * @brief USB periodic service - handles USB mass storage housekeeping
  * NORMAL priority. NOT REGISTERED any more: usbPeriodic() is a debug print.
  * Class kept for a later cleanup pass.
@@ -895,6 +919,7 @@ extern AsyncPassthroughService& asyncPassthroughService;
 extern TinyUSBService& tinyUSBService;
 extern PortHousekeepingService& portHousekeepingService;
 extern LedDumpService& ledDumpService;
+extern Ser3ModalService& ser3ModalService;
 extern USBPeriodicService& usbPeriodicService;
 extern OLEDService& oledService;
 extern OledGuiService& oledGuiService;
