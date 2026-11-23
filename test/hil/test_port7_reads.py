@@ -120,6 +120,20 @@ try:
     check(quiet == 0, f"port 1 received no byte in {20 * 3 * 0.3:.0f} s with no port 7 traffic ({quiet}); "
                       "bytes here are the firmware's own, not the calls'")
     check(n == 0, f"port 1 received no byte over 20 rounds of the three calls ({n})")
+
+    # 7. b and n asked on port 7 print nothing on port 1 and mark nothing
+    paths_before = rc.parse_paths(port7_command(":paths\n", 2.5))
+    with serial.Serial(jl.port1_path(), 115200, timeout=0.05) as ser:
+        ser.reset_input_buffer()
+        n = 0
+        for _ in range(10):
+            for c in ("b", ":b\n", "n"):
+                port7_command(c, 0.3)
+                n += len(ser.read(4096))
+        n += len(ser.read(4096))
+    paths_after = rc.parse_paths(port7_command(":paths\n", 2.5))
+    check(n == 0, f"port 1 received no byte over 10 rounds of b, :b and n on port 7 ({n})")
+    check(paths_after == paths_before, ":paths is the same before and after those rounds (nothing was marked)")
 finally:
     if snapshot is not None:
         restored, err = jl.guarded(jl.board_state_restore, snapshot)

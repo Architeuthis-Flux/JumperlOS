@@ -1848,7 +1848,9 @@ CommandResult cmd_showNetlist( char c, const String& line ) {
     if (target == nullptr) target = &Jerial;
     dropStaleScrollRegion( target );
 
-    couldntFindPath( 1 );
+    // Port 7 (USBSer3) is a machine reader: couldntFindPath prints on port 1 and marks, so it stays out.
+    bool port7 = ( target == (Stream*)&USBSer3 );
+    if ( !port7 ) couldntFindPath( 1 );
 
     target->print( "\n\n\rnetlist\n\r" );
     listNets( anythingInteractiveConnected( -1 ), target );
@@ -2097,6 +2099,9 @@ CommandResult cmd_showBridgeArray( char c, const String& line ) {
     Stream* target = Jerial.getResponseTarget( );
     if ( target == nullptr ) target = &Jerial;
     dropStaleScrollRegion( target );
+    bool port7 = ( target == (Stream*)&USBSer3 );
+    bool colorsWere = disableTerminalColors;
+    if ( port7 ) disableTerminalColors = true;   // changeTerminalColor writes to port 1 whatever the stream
 
     int showDupes = 1;
     String arg = getCommandArgs( line, 20 );
@@ -2118,7 +2123,7 @@ CommandResult cmd_showBridgeArray( char c, const String& line ) {
     target->println( jumperlessConfig.routing.stack_gpio );
     target->print( "adcDuplicates: " );
     target->println( jumperlessConfig.routing.stack_adcs );
-    couldntFindPath( 1 );
+    if ( !port7 ) couldntFindPath( 1 );
     target->print( "\n\rBridge Array\n\r" );
     printBridgeArray( target );
     target->print( "\n\n\n\rPaths\n\r" );
@@ -2126,6 +2131,7 @@ CommandResult cmd_showBridgeArray( char c, const String& line ) {
     target->print( "\n\n\rChip Status\n\r" );
     printChipStatus( target );
     target->print( "\n\n\r" );
+    disableTerminalColors = colorsWere;
     return CMD_DONT_SHOW_MENU;
 }
 
