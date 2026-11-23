@@ -64,6 +64,7 @@ enum ConfigApplyHook : uint8_t {
     HOOK_PSRAM,               // applyPsramModeChange + MicroPython reinit
     HOOK_PROBE_AUTOCONNECT,   // routableBufferPower on/off now
     HOOK_PROBE_POWER_SOURCE,  // clamp 0/1 + infraNudge when the order changed
+    HOOK_NET_CURRENTS,        // infraNudge when it changed: the tap reserve follows it
     HOOK_ENCODER_PIO,         // clamp -1..2 (applied next boot)
     HOOK_LED_REFRESH_US,      // clamp >= 0
     HOOK_USB_CDC_DTR,         // usb_cdc_set_ignore_dtr + DTR lockout + apply

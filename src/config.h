@@ -172,7 +172,7 @@
 // --- [measurement] ---------------------------------------------------------
 // The net voltage/current scan and how its results are shown.
 #define JL_CFG_MEASUREMENT(X) \
-  X(measurement, net_currents, INT, 1, 0, 1, 1, nullptr, HOOK_NONE, JLC_LEDS, \
+  X(measurement, net_currents, INT, 1, 0, 1, 1, nullptr, HOOK_NET_CURRENTS, JLC_LEDS, \
     "Scan node voltages in the background and show per-connection current as marching ants on the LEDs (V5 only).") \
   X(measurement, current_flow, INT, 0, 0, 1, 1, currentFlowTable, HOOK_NONE, JLC_LEDS, \
     "Direction the current ants march: conventional (+ to -) or electron (- to +); reported values stay conventional.") \

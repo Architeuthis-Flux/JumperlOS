@@ -562,6 +562,11 @@ void validateTransactionConsistency(void) {
 // setChipYStatusSafe().
 static bool routingDuplicatePathNow = false;
 
+// The reserve keeps copper for the net scan's taps. With the scan off there are none to keep it for.
+static bool tapReserveOn(void) {
+  return routingDuplicatePathNow && jumperlessConfig.measurement.net_currents != 0;
+}
+
 static int virginChipKYRowCount(void) {
   int count = 0;
   for (int y = 0; y < 8; y++) {
@@ -581,7 +586,7 @@ static int virginChipKYRowCount(void) {
 static const int kTapKRowReserve = 1;
 
 static bool reservedKRowForSenseTaps(int chip, int y) {
-  return routingDuplicatePathNow && chip == CHIP_K &&
+  return tapReserveOn() && chip == CHIP_K &&
          globalState.connections.chipStates[CHIP_K].yStatus[y] == -1 &&
          virginChipKYRowCount() <= kTapKRowReserve;
 }
@@ -877,7 +882,7 @@ static int virginHubLanesIntoK(void) {
 //  * the last virgin hub lane into K (IK, JK, KL) - the way in for every tap
 //    that had to leave its chip through I, J or L.
 static bool reservedTapEscapeX(int chip, int x) {
-  if (!routingDuplicatePathNow || chip < 0 || chip >= 12 || x < 0 || x >= 16) {
+  if (!tapReserveOn() || chip < 0 || chip >= 12 || x < 0 || x >= 16) {
     return false;
   }
   int to = globalState.connections.chipStates[chip].xMap[x];
@@ -914,7 +919,7 @@ static bool reservedTapEscapeX(int chip, int x) {
 // one of the last tap escapes (K's row: every kind; I/J/L's row: taps of
 // nodes on that chip).
 static bool reservedTapEscapeY(int chip, int y) {
-  if (!routingDuplicatePathNow || y < 0 || y >= 8) {
+  if (!tapReserveOn() || y < 0 || y >= 8) {
     return false;
   }
   if (chip >= 0 && chip < 8) {
