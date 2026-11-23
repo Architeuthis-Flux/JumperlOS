@@ -27,11 +27,13 @@ def gen():
     return (int(m.group(1)), int(m.group(2))) if m else (None, None)
 
 
-def net_scan_enabled():
-    cfg = jl.device_text("/config.txt")
-    m = re.search(r"\[measurement\](.*?)(?=\n\[|\Z)", cfg, re.S)
-    m2 = re.search(r"net_currents\s*=\s*(\d)", m.group(1)) if m else None
-    return int(m2.group(1)) if m2 else None
+def scan_setting(cfg):
+    """net_currents in [measurement] of a config text: True (on), False (off),
+    or None when it cannot be read. "1"/"0" and "true"/"false" are all sane
+    values (test_config.py); a value that is neither is not read as off."""
+    m = re.search(r"\[measurement\](.*?)(?=\n\[|\Z)", cfg or "", re.S)
+    m2 = re.search(r"(?m)^\s*net_currents[ \t]*=[ \t]*([^\s;#]+)", m.group(1)) if m else None
+    return {"1": True, "true": True, "0": False, "false": False}.get(m2.group(1).lower()) if m2 else None
 
 
 snapshot = jl.board_state_capture()
@@ -77,9 +79,11 @@ try:
           ":paths lists the bridge 1 to 2")
 
     # 5. 100 rounds: what was planned is what was sent, whenever the board was still
-    if net_scan_enabled() != 1:
+    scan = scan_setting(jl.device_text("/config.txt"))
+    check(scan is not None, "net_currents in [measurement] of /config.txt could be read (1, 0, true or false)")
+    if scan is False:
         print("  SKIP check 5: net scan is off in /config.txt (nothing taps)")
-    else:
+    elif scan:
         counted = 0
         bad = []
         for n in range(100):
@@ -99,17 +103,23 @@ try:
         check(counted >= 90, f"at least 90 of 100 rounds were still ({counted})")
         check(not bad, f"sent == planned in every counted round ({bad[:3]})")
 
-    # 6. port 1 hears nothing from the three calls
+    # 6. port 1 hears nothing from the three calls. First a baseline: port 1 read for as long as the 20 rounds
+    # take (3 calls of 0.3 s each), with no port 7 traffic, so a print the firmware makes by itself is told apart
     import serial
     with serial.Serial(jl.port1_path(), 115200, timeout=0.05) as ser:
         ser.reset_input_buffer()
+        quiet, t0 = 0, time.time()
+        while time.time() - t0 < 20 * 3 * 0.3:
+            quiet += len(ser.read(4096))
         n = 0
         for _ in range(20):
             for c in (":gen\n", ":paths\n", ":crossbar\n"):
                 port7_command(c, 0.3)
             n += len(ser.read(4096))
         n += len(ser.read(4096))
-    check(n == 0, f"port 1 received no byte over 20 rounds ({n})")
+    check(quiet == 0, f"port 1 received no byte in {20 * 3 * 0.3:.0f} s with no port 7 traffic ({quiet}); "
+                      "bytes here are the firmware's own, not the calls'")
+    check(n == 0, f"port 1 received no byte over 20 rounds of the three calls ({n})")
 finally:
     if snapshot is not None:
         restored, err = jl.guarded(jl.board_state_restore, snapshot)
