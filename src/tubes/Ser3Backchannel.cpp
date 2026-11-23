@@ -46,6 +46,8 @@
 #include "Undo.h"
 #include "AdcRing.h"
 #include "Probing.h"
+#include "RouteSafety.h"
+#include "CoreMailbox.h"
 
 // ============================================================================
 // USBSer3 Backchannel - Machine-Parseable Commands
@@ -88,6 +90,8 @@ static Ser3Verb usbSer3_verbs[] = {
     { "oled:stream:off", "Stop streaming the framebuffer",         "",               "{oled_stream:off}",             ":oled:stream:off", 0 },
     { "leds",      "Breadboard LED snapshot",                      "",               "leds{<n>:<rgb hex>...}",        ":leds",            2000 },
     { "crossbar",  "Crossbar matrix snapshot",                     "",               "xbar{12x8:<hex>...}",           ":crossbar",        400 },
+    { "gen",       "Routing generation, and whether core 2 is idle", "",            "gen{<n>,<0|1>}",                ":gen",             50 },
+    { "paths",     "Bridge array, path table, chip status (b's three blocks, no side effects)", "", "text",            ":paths",           6000 },
     { "xbar",      "Alias of crossbar",                            "",               "xbar{12x8:<hex>...}",           ":xbar",            400 },
     { "fs",        "Filesystem walk",                              "",               "f|path|size / d|path",          ":fs",              0 },
     { "json",      "JSON state (optionally one section)",          "[:section]",     "json",                          ":json:nets",       6000 },
@@ -375,9 +379,30 @@ static void usbSer3_sendLeds(Stream* out) {
     out->write((const uint8_t*)b, len);
 }
 
+static void usbSer3_sendGen(Stream* out) {
+    out->printf("gen{%lu,%d}\r\n", (unsigned long)routingGeneration, core1req::allIdle() ? 1 : 0);
+}
+
+static void usbSer3_sendPaths(Stream* out) {
+    bool was = disableTerminalColors;
+    disableTerminalColors = true;      // changeTerminalColor ignores its stream and writes to port 1
+    out->print("\n\rBridge Array\n\r");
+    printBridgeArray(out);
+    out->print("\n\n\n\rPaths\n\r");
+    printPathsCompact(1, out);
+    out->print("\n\n\rChip Status\n\r");
+    printChipStatus(out);
+    out->print("\n\n\r");
+    disableTerminalColors = was;
+}
+
 static void usbSer3_sendCrossbar(Stream* out) {
     chipXYBitfield snap[12];
-    memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
+    for (int i = 0; i < 4; i++) {      // a sense tap is in the shadow for about 1 ms and raises core2busy
+        waitCore2();
+        memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
+        if (!core2busy) break;
+    }
     static char b[16 + 12 * 8 * 4 + 8];
     int len = snprintf(b, sizeof(b), "xbar{12x8:");
     for (int chip = 0; chip < 12; chip++) {
@@ -797,6 +822,10 @@ static void usbSer3_dispatchVerb(Stream* out, const String& verb) {
         usbSer3_sendLeds(out);
     } else if (head == "crossbar" || head == "xbar") {
         usbSer3_sendCrossbar(out);
+    } else if (head == "gen") {
+        usbSer3_sendGen(out);
+    } else if (head == "paths") {
+        usbSer3_sendPaths(out);
     } else if (head == "fs") {
         runFilesystemWalk(out);
     } else if (head == "json") {
