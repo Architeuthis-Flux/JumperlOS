@@ -134,6 +134,17 @@ try:
     paths_after = rc.parse_paths(port7_command(":paths\n", 2.5))
     check(n == 0, f"port 1 received no byte over 10 rounds of b, :b and n on port 7 ({n})")
     check(paths_after == paths_before, ":paths is the same before and after those rounds (nothing was marked)")
+
+    # 8. a sense tap in flight never shows in Chip Status: :paths waits it out, so net 59 is in none of 100 replies
+    if scan is False:
+        print("  SKIP check 8: net scan is off in /config.txt (nothing taps)")
+    elif scan:
+        seen = 0
+        for _ in range(100):
+            cs = rc.parse_chip_status(port7_command(":paths\n", 1.5))
+            if any(59 in (xs + ys) for xs, ys in cs.values()):
+                seen += 1
+        check(seen == 0, f"net 59 in none of 100 :paths replies' Chip Status ({seen} showed it)")
 finally:
     if snapshot is not None:
         restored, err = jl.guarded(jl.board_state_restore, snapshot)

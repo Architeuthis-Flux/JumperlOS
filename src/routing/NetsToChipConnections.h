@@ -86,7 +86,10 @@ void printPathsCompact(int showCullDupes = 1, Stream* target = &Serial);
 
 void resolveAltPaths(int allowStacking = 0, int powerOnly = -1, int noOrOnlyDuplicates = 2, int startIndex = 0);
 
-void printChipStatus(Stream* target = &Serial);
+struct ChipLedger { int8_t x[12][16]; int8_t y[12][8]; };
+
+// from: a copy of the chip ledger to print instead of the live one (nullptr = the live one)
+void printChipStatus(Stream* target = &Serial, const ChipLedger* from = nullptr);
 
 
 

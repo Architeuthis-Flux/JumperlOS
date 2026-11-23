@@ -86,6 +86,7 @@
  *                         (waits out a sense tap: core2busy, 4 tries)
  *   :gen                  routing generation + core 2 idle  gen{<n>,<0|1>}
  *   :paths                bridge array, path table, chip status (b's blocks)
+ *                         (Chip Status waits out a sense tap)
  *   :fs                   filesystem walk (f|path|size / d|path lines)
  *   :json[:section]       JSON state (section = power|nets|gpio|overlays)
  *   :yaml :nets :adc :all|:status :slot :config :history :ver

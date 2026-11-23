@@ -6820,7 +6820,7 @@ void printPathsCompact(int showCullDupes, Stream* target) {
   target->flush();
 }
 
-void printChipStatus(Stream* target) {
+void printChipStatus(Stream* target, const ChipLedger* from) {
   target->println(
       "\n\rchip\t0    1    2    3    4    5    6    7    8    9    10   "
       "11   "
@@ -6830,11 +6830,11 @@ void printChipStatus(Stream* target) {
     target->print(chipNumToChar(i));
     target->print("\t");
     for (int j = 0; j < 16; j++) {
-      if (globalState.connections.chipStates[i].xStatus[j] == -1) {
+      if ((from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j]) == -1) {
         spaces += target->print(".");
       } else {
-        changeTerminalColor(globalState.connections.nets[globalState.connections.chipStates[i].xStatus[j]].termColor, false, target);
-        spaces += printNetOrNumber(globalState.connections.chipStates[i].xStatus[j], target);
+        changeTerminalColor(globalState.connections.nets[(from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j])].termColor, false, target);
+        spaces += printNetOrNumber((from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j]), target);
         changeTerminalColor(-1, false, target);
       }
       for (int k = 0; k < 4 - spaces; k++) {
@@ -6845,11 +6845,11 @@ void printChipStatus(Stream* target) {
     }
     target->print("\t");
     for (int j = 0; j < 8; j++) {
-      if (globalState.connections.chipStates[i].yStatus[j] == -1) {
+      if ((from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j]) == -1) {
         spaces += target->print(".");
       } else {
-        changeTerminalColor(globalState.connections.nets[globalState.connections.chipStates[i].yStatus[j]].termColor, false, target);
-        spaces += printNetOrNumber(globalState.connections.chipStates[i].yStatus[j], target);
+        changeTerminalColor(globalState.connections.nets[(from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j])].termColor, false, target);
+        spaces += printNetOrNumber((from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j]), target);
         changeTerminalColor(-1, false, target);
       }
 

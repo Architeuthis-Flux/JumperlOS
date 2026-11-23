@@ -386,12 +386,21 @@ static void usbSer3_sendGen(Stream* out) {
 static void usbSer3_sendPaths(Stream* out) {
     bool was = disableTerminalColors;
     disableTerminalColors = true;      // changeTerminalColor ignores its stream and writes to port 1
+    ChipLedger led;
+    for (int i = 0; i < 4; i++) {          // as :crossbar: a tap claims lanes as net 59 for about 1 ms, core2busy up
+        waitCore2();
+        for (int c = 0; c < 12; c++) {
+            memcpy(led.x[c], globalState.connections.chipStates[c].xStatus, sizeof(led.x[c]));
+            memcpy(led.y[c], globalState.connections.chipStates[c].yStatus, sizeof(led.y[c]));
+        }
+        if (!core2busy) break;
+    }
     out->print("\n\rBridge Array\n\r");
     printBridgeArray(out);
     out->print("\n\n\n\rPaths\n\r");
     printPathsCompact(1, out);
     out->print("\n\n\rChip Status\n\r");
-    printChipStatus(out);
+    printChipStatus(out, &led);
     out->print("\n\n\r");
     disableTerminalColors = was;
 }
