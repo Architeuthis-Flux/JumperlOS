@@ -43,8 +43,10 @@
  * for 25 ms there, not 2 s, and a bare ':' shows no help. The short list holds
  * in the menu's columns view on the terminal (what K opens) and in a menu on
  * the board alone. Only a menu printed on the terminal without that view, with
- * line buffering on, runs the main loop's entry itself: there every verb is
- * answered as usual and the modal service stands down. In an app or a running
+ * line buffering on, runs the main loop's entry itself, from its list loops
+ * only: there a verb off the short list is answered while the menu's list is
+ * showing, and may be refused as busy on its option, node and yes/no screens
+ * (or after a pass of the list over 50 ms). In an app or a running
  * script the port is silent, as before. On the OG nothing changed.
  *
  * ===========================================================================

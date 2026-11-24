@@ -798,6 +798,9 @@ static void usbSer3_watch(Stream* out, const String& rest) {
 // The end of every pass of the port's service: after the inquiries, so never inside a reply
 // and never between an echo and its reply.
 static void usbSer3_watchTick(void) {
+    // Assumes USBSer3 is CDC interface 3, which holds when all four serial ports are begun. With
+    // serial_1.function = 0 USBSer1 is not begun (ArduinoStuff.cpp), USBSer3 takes interface 2,
+    // and this would read another port's DTR.
     bool dtr = (tud_cdc_n_get_line_state(3) & 0x01) != 0;   // the line itself; USBSer3.dtr() is faked under ignore_dtr
     if (usbSer3_dtrWas && !dtr) usbSer3_watchOn[0] = false; // the host closed the port
     usbSer3_dtrWas = dtr;

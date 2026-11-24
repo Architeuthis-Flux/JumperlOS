@@ -170,9 +170,10 @@ try:
                 seen += 1
         check(seen == 0, f"net 59 in none of 100 :paths replies' Chip Status ({seen} showed it)")
 
-    # 9 to 14: the watch, on one held session. Check 4 left the bridge 1 to 2 in place, so it is
-    # taken out first: check 11's connect(1, 2) must make a new bridge
-    jl_exec("disconnect(1, 2)")
+    # 9 to 14: the watch, on one held session. Check 4 left the bridge 1 to 2 in place, and the bench
+    # may hold the others, so all are taken out first, before the watch is on: each connect in checks
+    # 11 and 12 must make a new bridge (a connect that changes nothing may rebuild nothing)
+    jl_exec("disconnect(1, 2)\ndisconnect(3, 4)\ndisconnect(5, 6)\ndisconnect(7, 8)\ndisconnect(9, 10)")
     time.sleep(1.0)
     s = session()
     try:
@@ -197,7 +198,10 @@ try:
         r = ask(s, "", 20.0)
         check("changed{" not in r, f"no changed{{}} line in 20 s on a still board ({r!r})")
 
-        # 11. one line for a connect, at the new generation, and one for three connects
+        # 11. one line for a connect, at the new generation; then three connects in one exec. The spec
+        # promises one line for each idle moment after the routing moved, not one for each connect, and
+        # whether the three make one rebuild or up to three with idle moments between is not
+        # established: so one to three lines, the last at the generation :gen then gives
         jl_exec("connect(1, 2)")
         r = ask(s, "", 2.0)
         ms = CHANGED.findall(r)
@@ -207,10 +211,17 @@ try:
         check(f"gen{{{M},1}}" in r, f":gen right after answers gen{{{M},1}} ({r!r})")
         jl_exec("connect(3, 4)\nconnect(5, 6)\nconnect(7, 8)")
         r = ask(s, "", 2.0)
-        check(len(CHANGED.findall(r)) == 1, f"three connects in one exec bring one changed{{}} line ({r!r})")
+        ms = CHANGED.findall(r)
+        g = ask(s, ":gen\n", 0.4)
+        check(1 <= len(ms) <= 3 and f"gen{{{ms[-1]},1}}" in g,
+              f"three connects in one exec bring one to three changed{{}} lines, the last at :gen's generation "
+              f"({r!r}, then {g!r})")
 
-        # 12. no line inside a capture: it comes after cap_end. Nothing is written to port 7 meanwhile,
-        # since any byte in stops a capture
+        # 12. a capture and a connect: one line follows cap_end. The capture holds core 0 and the REPL
+        # that runs connect(9, 10) is serviced on core 0, so the connect very likely lands after
+        # cap_end: "no changed{} before cap_end" can hardly fail here and does not show that a capture
+        # holds a line back. What the check shows is that cap_end comes and exactly one line follows
+        # it. Nothing is written to port 7 meanwhile, since any byte in stops a capture
         s.write(b":every:100ms:10:gen\n")
         s.flush()
         time.sleep(0.5)

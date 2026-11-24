@@ -210,9 +210,10 @@ board's four ports. Open it at 115200. It makes, removes and reroutes no
 connection and changes no stored setting. It is not a Python prompt, though
 one verb, `:fs`, starts MicroPython if it is not running and runs a directory
 walk in it. Three verbs switch a stream of lines to it on and off:
-`:oled:stream`, `:watch`, and `:padgate`, which sets the run-time copy of the
-probing diagnostics flag (on sends the diagnostics to this port; off turns
-them off, on port 1 too, until a reboot; the stored setting is unchanged).
+`:oled:stream`, `:watch`, and `:padgate` (`:padgate:on` and `:padgate:off` set the run-time copy of
+`debug.probing`; some of its lines print on the main terminal, not on this
+port; the stored setting is not changed and takes over again when the config
+is next saved or applied, or at a reboot).
 
 - **A single character is answered at once**, with no echo: `N` gives the net
   list as JSON. A command that is not a read gives a `{"error":"blocked",...}`
@@ -297,8 +298,9 @@ The `watch_usage` line, byte for byte:
 - **What ends a watch.** `:watch:routing:off`; a reboot (it is off at boot);
   and a fall of port 7's DTR line, which is the host closing the port when it
   had raised DTR. DTR is read from the USB line state, not through the
-  `ignore_dtr` setting. A host that never raises DTR keeps its watch until
-  `:off`. `:stop` cancels a capture and leaves the watch on. Whether Chrome
+  `ignore_dtr` setting. A host that never raises DTR keeps its watch until `:off`,
+  but hears its lines only with `usb_cdc.ignore_dtr` on: by default the
+  board drops what it writes to a port whose DTR is down. `:stop` cancels a capture and leaves the watch on. Whether Chrome
   raises DTR on open and drops it on close is not established.
 
 ### A worked exchange
@@ -356,7 +358,8 @@ main loop.
 
 Which menus: only a menu printed on the main terminal without the columns view
 and with line buffering on runs the main loop's own service of this port, and
-there every verb is answered as usual. Every other menu (the columns view that
+there a verb off the short list is answered while the menu's list is
+showing, and may be refused as busy on its option, node and yes/no screens. Every other menu (the columns view that
 `K` opens on port 1, a menu shown on the board alone, a terminal menu with
 line buffering off) gets the short list, as probe mode does. In an app or a
 running script the port says nothing until it ends. Released firmware
