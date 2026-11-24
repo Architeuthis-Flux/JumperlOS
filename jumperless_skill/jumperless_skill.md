@@ -206,10 +206,13 @@ The board's fourth USB serial port is a machine backchannel (USBSer3, the
 fourth CDC interface). On macOS its name ends `JLV5port7`
 (`/dev/cu.usbmodemJLV5port7`; `test/hil/port7.py` finds it with the glob
 `/dev/cu.usbmodem*JLV5port7`). On Linux and Windows it is the last of the
-board's four ports. Open it at 115200. It does not run Python. It makes,
-removes and reroutes no connection and changes no setting; three verbs
-(`:oled:stream`, `:padgate`, `:watch`) switch a stream of lines to it on and
-off.
+board's four ports. Open it at 115200. It makes, removes and reroutes no
+connection and changes no stored setting. It is not a Python prompt, though
+one verb, `:fs`, starts MicroPython if it is not running and runs a directory
+walk in it. Three verbs switch a stream of lines to it on and off:
+`:oled:stream`, `:watch`, and `:padgate`, which sets the run-time copy of the
+probing diagnostics flag (on sends the diagnostics to this port; off turns
+them off, on port 1 too, until a reboot; the stored setting is unchanged).
 
 - **A single character is answered at once**, with no echo: `N` gives the net
   list as JSON. A command that is not a read gives a `{"error":"blocked",...}`
@@ -220,10 +223,11 @@ off.
 - **`:help` and `:cmds` list every verb** from the firmware's own table
   (`usbSer3_verbs[]` in `src/tubes/Ser3Backchannel.cpp`), so they are the
   list to trust over this page.
-- **Which firmware.** `:gen`, `:paths`, `:watch` and the fixes below are on
-  the branch `port7-routing-reads`, in no release yet; they need firmware
-  newer than 5.7.11.5. A build of that branch still says 5.7.11.5 to `:ver`,
-  so test the verb itself: older firmware answers
+- **Which firmware.** `:gen`, `:paths`, `:watch`, the wait for sense taps in
+  `:crossbar` and the other changes below are on the branch
+  `port7-routing-reads`, in no release yet; they need firmware newer than
+  5.7.11.5. A build of that branch still says 5.7.11.5 to `:ver`, so test the
+  verb itself: older firmware answers
   `{"error":"unknown_verb","verb":"watch:routing:on"}` (and the same with
   `gen` or `paths`).
 - **Not run on a board.** The port's rules (what `:watch` asks, when a line is
@@ -268,7 +272,7 @@ topic exists, `routing`.
 | `:watch:routing` | `{"watch":"routing","state":"off","gen":<n>}`: the state; nothing changes |
 | `:watch:routing:on` | `{"watch":"routing","state":"on","gen":<n>}` |
 | `:watch:routing:off` | `{"watch":"routing","state":"off","gen":<n>}` |
-| `:watch:<other>`, with or without a state | `{"error":"unknown_topic","topic":"<other>","topics":["routing"]}` |
+| `:watch:<other>`, with or without a state | `{"error":"unknown_topic","topic":"<other>","topics":["routing"]}`, with `<other>` sent back in lower case |
 | `:watch:routing:<other word>` | the `watch_usage` line below |
 | nothing (the watch is on) | `changed{routing,<n>}` |
 
@@ -350,13 +354,14 @@ A `:paths` reply is about 4 kB written between two probe ticks, and a host
 that keeps the port open and stops reading stalls the probe, as it stalls the
 main loop.
 
-Which menus: the short list holds in the click menu's columns view on the
-main terminal (what `K` opens on port 1) and in a menu shown on the board
-alone. A menu printed on the main terminal without the columns view, with
-line buffering on, runs the main loop's own service of this port: there every
-verb is answered as usual. In an app or a running script the port says
-nothing until it ends. Firmware without these changes says nothing in probe
-mode and the menus either. None of this has been seen on a board.
+Which menus: only a menu printed on the main terminal without the columns view
+and with line buffering on runs the main loop's own service of this port, and
+there every verb is answered as usual. Every other menu (the columns view that
+`K` opens on port 1, a menu shown on the board alone, a terminal menu with
+line buffering off) gets the short list, as probe mode does. In an app or a
+running script the port says nothing until it ends. Released firmware
+(5.7.11.5 and before) says nothing in probe mode and the menus either. None of
+this has been seen on a board.
 
 ---
 
