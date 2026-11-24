@@ -2632,6 +2632,7 @@ void bridgesToPaths(
   // couldntFindPath();
   checkForOverlappingPaths();
   validateAllPaths();
+  infraNoteRouting();
   #if PROFILE_BRIDGES_TO_PATHS
   Serial.print("  validation: "); Serial.print(micros() - btp_step); Serial.println(" us");
   btp_step = micros();
