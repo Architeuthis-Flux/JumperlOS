@@ -248,7 +248,9 @@ try:
         s.close()
 
     # 15. a click menu open on the terminal: :gen is answered within 100 ms, and :every is a capture
-    # (the menu's loop runs the main loop's entry, line buffering on) or busy (it does not). Port 1
+    # or busy. A menu opened with K is the columns view, whose loop does not run the main loop's
+    # entry (Menus.cpp, menuKeyboardExitPending), so busy is what a reading of the code predicts; a
+    # capture would mean the menu's loop ran that entry. No board has shown which yet. Port 1
     # is held, as test_click_menu.py does: port1_command adds a newline after K and primes a fresh
     # connection with one, and a newline is the menu's click. q closes the menu in the finally.
     p1 = serial.Serial(jl.port1_path(), 115200, timeout=0.05)

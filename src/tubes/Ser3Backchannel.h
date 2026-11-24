@@ -40,10 +40,12 @@
  * answers N, :nets, :ver, :gen, :paths, :crossbar, :xbar, :watch... and :stop,
  * and refuses everything else, :every, :bench and :repeat among it, with
  * {"error":"busy","reason":"modal","inq":...,"ok":[...]}. A ':' line is waited
- * for 25 ms there, not 2 s, and a bare ':' shows no help. A click menu shown on
- * the terminal with line buffering on runs the main loop's entry itself, and
- * there every verb is answered as usual. In an app or a running script the
- * port is silent, as before. On the OG nothing changed.
+ * for 25 ms there, not 2 s, and a bare ':' shows no help. The short list holds
+ * in the menu's columns view on the terminal (what K opens) and in a menu on
+ * the board alone. Only a menu printed on the terminal without that view, with
+ * line buffering on, runs the main loop's entry itself: there every verb is
+ * answered as usual and the modal service stands down. In an app or a running
+ * script the port is silent, as before. On the OG nothing changed.
  *
  * ===========================================================================
  *  WIRE PROTOCOL  (hybrid: instant single-char + ':' verbs)

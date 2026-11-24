@@ -1251,10 +1251,10 @@ static void usbSer3_sendBusy(const char* inq) {
 
 // Two entries: the main loop's (Jerial.service, modal false) and Ser3ModalService's in probe
 // mode and the menus (modal true). One flag keeps either from running inside the other. A modal
-// pass stands down while the main loop's entry has run in the last 50 ms (a click menu on the
-// terminal with line buffering on calls it), answers only what ser3ModalAnswers allows, waits
-// 25 ms for a ':' line and skips the tap wait. The loop below has no return: every branch ends
-// in continue, so the flags are always cleared.
+// pass stands down while the main loop's entry has run in the last 50 ms (a menu printed on the
+// terminal without the columns view, line buffering on, calls it), answers only what
+// ser3ModalAnswers allows, waits 25 ms for a ':' line and skips the tap wait. The loop below
+// has no return: every branch ends in continue, so the flags are always cleared.
 void SingleCharCommands::serviceUSBSer3(bool modal) {
     static String lastInquiry;
     if (usbSer3_inService) return;                             // never one pass inside another
@@ -1403,6 +1403,7 @@ void SingleCharCommands::serviceUSBSer3(bool modal) {
         USBSer3.flush();
     }
     usbSer3_watchTick();
+    if (!modal) usbSer3_lastNormalMs = millis();   // stamped at the end too: a long normal pass keeps the modal one out
     usbSer3_modal = false;
     usbSer3_inService = false;
 }
