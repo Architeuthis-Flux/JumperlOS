@@ -175,6 +175,23 @@ void mp_embed_deinit(void) {
     machine_pin_irq_deinit();
     machine_timer_deinit_all();
     mp_deinit();
+
+    #if MICROPY_GC_SPLIT_HEAP_AUTO
+    // Give back every area the heap grew into (MICROPY_GC_SPLIT_HEAP_AUTO).
+    // The next mp_embed_init() runs gc_init(), which rebuilds the area list
+    // from the first area alone - anything still linked here would simply be
+    // forgotten, and a soft reset (one per host exec with --soft-reboot) would
+    // leak it. The PSRAM region is on this list as well and is not malloc'd:
+    // MP_PLAT_HEAP_AREA_IS_AUTO skips it.
+    for (mp_state_mem_area_t *a = MP_STATE_MEM(area).next; a != NULL;) {
+        mp_state_mem_area_t *next = a->next;
+        if (MP_PLAT_HEAP_AREA_IS_AUTO(a)) {
+            MP_PLAT_FREE_HEAP(a);
+        }
+        a = next;
+    }
+    MP_STATE_MEM(area).next = NULL;
+    #endif
 }
 
 // Non-zero while the VM is executing code via mp_embed_exec_str. Read by
@@ -183,6 +200,60 @@ void mp_embed_deinit(void) {
 // script that is still on the C stack (both were live crash paths: service()
 // is reached from inside time.sleep via mp_hal_delay_ms -> serviceCritical).
 volatile int jl_vm_exec_depth = 0;
+
+// The same for code run through pyexec (the raw REPL on port 5, the event
+// REPL): non-zero between MICROPY_BOARD_BEFORE_PYTHON_EXEC and ..._AFTER_....
+// Together the two say "a script is executing right now", which is what the
+// USB interrupt-character callback (tud_cdc_rx_wanted_cb, Python_Proper.cpp)
+// needs to know: a Ctrl-C that arrives at an idle prompt belongs to the REPL
+// and must not be turned into a KeyboardInterrupt for the NEXT script.
+volatile int jl_pyexec_depth = 0;
+extern bool mp_interrupt_requested;
+
+// A SystemExit INSTANCE for the Ctrl-D-while-running path in
+// Python_Proper.cpp (which sees obj.h with C++ linkage and cannot call
+// mp_obj_new_exception itself). Falls back to MicroPython's emergency
+// exception object when the heap is full.
+mp_obj_t jl_new_system_exit(void) {
+    return mp_obj_new_exception(&mp_type_SystemExit);
+}
+
+// After an uncaught MemoryError: say how full the heap is and what clears it.
+//
+// When a script dies of MemoryError its globals stay alive, so the heap stays
+// full - and then nothing runs, not even `del x`, because compiling a line
+// needs a few hundred bytes too. From the outside that reads as "MicroPython
+// is broken" (bench, 2026-11-26: after one test filled the heap, every later
+// command failed with "allocating 264 bytes" until a soft reset; an agent hit
+// the same wall that morning). The traceback alone does not say that a soft
+// reset is the way out, so this does. Prints with stack buffers only.
+void jl_after_exception_print_hook(void *exception) {
+    if (exception == NULL) {
+        return;
+    }
+    mp_obj_t exc = MP_OBJ_FROM_PTR(exception);
+    if (!mp_obj_is_exception_instance(exc) ||
+        !mp_obj_is_subclass_fast(MP_OBJ_FROM_PTR(mp_obj_get_type(exc)), MP_OBJ_FROM_PTR(&mp_type_MemoryError))) {
+        return;
+    }
+    gc_info_t info;
+    gc_info(&info);
+    size_t grow = 0;
+    #if MICROPY_GC_SPLIT_HEAP_AUTO
+    grow = info.max_new_split;
+    #endif
+    if (grow >= 8 * 1024) {
+        mp_printf(&mp_plat_print,
+            "  The heap is %u KB with %u KB free and can still grow by %u KB; this one object needed more than that in one piece.\n",
+            (unsigned)(info.total / 1024), (unsigned)(info.free / 1024), (unsigned)(grow / 1024));
+    } else {
+        mp_printf(&mp_plat_print,
+            "  The heap is %u KB with %u KB free and cannot grow any further.\n"
+            "  Names left over from earlier in this session still hold it: a soft reset (Ctrl-D) gives a clean heap,\n"
+            "  or del the ones you are done with. jumperless.mem_report() shows where the RAM is.\n",
+            (unsigned)(info.total / 1024), (unsigned)(info.free / 1024));
+    }
+}
 
 // Execute a string of Python code
 int mp_embed_exec_str(const char *str) {
@@ -231,6 +302,7 @@ int mp_embed_exec_str(const char *str) {
         mp_handle_pending(false);       // Discard any stale pending exception/callbacks
         
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
+        jl_after_exception_print_hook(nlr.ret_val);
         jl_vm_exec_depth--;
         return -1;
     }
@@ -263,6 +335,19 @@ void mp_embed_repl(void) {
 // Note: Using int/unsigned int in declaration (mpconfigport.h) to avoid header ordering issues
 void jl_before_python_exec_hook(int parse_input_kind, unsigned int exec_flags) {
     (void)exec_flags;  // Unused for now
+
+    // A request left over from before this exec (every host opens a session
+    // with Ctrl-C at the idle prompt) must not interrupt the script that is
+    // about to start.
+    // (pyexec never nests - MpRemoteService refuses to feed it while any
+    // script is on the C stack - so this is a flag, set here and cleared in
+    // the after hook. A flag cannot be left stuck above zero by an exit path
+    // that skipped the after hook; a counter could, and a stuck count would
+    // turn every idle-prompt Ctrl-C into an interrupt for the next script.)
+    if (jl_vm_exec_depth == 0) {
+        mp_interrupt_requested = false;
+    }
+    jl_pyexec_depth = 1;
     
     // Only notify for file input (complete scripts), not for REPL single-line inputs
     // MP_PARSE_FILE_INPUT = 1, MP_PARSE_SINGLE_INPUT = 2
@@ -293,6 +378,7 @@ void jl_before_python_exec_hook(int parse_input_kind, unsigned int exec_flags) {
 // Note: Using int/unsigned int in declaration (mpconfigport.h) to avoid header ordering issues,
 // but treating them as mp_parse_input_kind_t and mp_uint_t internally
 void jl_after_python_exec_hook(int parse_input_kind, unsigned int exec_flags, void *exception, int *result) {
+    jl_pyexec_depth = 0;
     (void)exec_flags;        // Unused for now
     (void)exception;         // Unused for now
     (void)result;            // Unused for now

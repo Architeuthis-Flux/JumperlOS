@@ -43,13 +43,16 @@ bool debugFPtime = false;
 // ever truncated, the YAML state path in States.cpp is the real store.
 #if defined(OG_JUMPERLESS)
 createSafeString(nodeFileString, 900);
-createSafeString(currentColorSlotColorsString, 512);
 createSafeString(specialFunctionsString, 900);
 #else
 createSafeString(nodeFileString, 1800);
-createSafeString(currentColorSlotColorsString, 1500);
 createSafeString(specialFunctionsString, 2800);
 #endif
+// Nothing writes this any more (its one .clear() is commented out below); the
+// only reader prints it when non-empty, which it never is. It was a 1.5 KB
+// buffer (512 B on the OG) holding an empty string, so it is now the smallest
+// SafeString that still satisfies that reader.
+createSafeString(currentColorSlotColorsString, 8);
 
 // General-purpose nodeFileString backup/restore system
 // // static char nodeFileStringBackup[1800];
@@ -2989,7 +2992,11 @@ void parseStringToBridges(void) {
     // Jerial.print("stringIndex = ");
     // Jerial.println(stringIndex);
 
-    buffer.toInt(globalState.connections.paths[newBridgeIndex].node1);
+    {  // SafeString::toInt wants an int&; the field is a pathInt. Unchanged on a failed parse, as before.
+      int parsed = globalState.connections.paths[newBridgeIndex].node1;
+      buffer.toInt(parsed);
+      globalState.connections.paths[newBridgeIndex].node1 = parsed;
+    }
 
     // Jerial.print("globalState.connections.paths[newBridgeIndex].node1 = ");
     // Jerial.println(globalState.connections.paths[newBridgeIndex].node1);
@@ -3002,7 +3009,11 @@ void parseStringToBridges(void) {
     stringIndex =
         specialFunctionsString.stoken(buffer, stringIndex, delimiters);
 
-    buffer.toInt(globalState.connections.paths[newBridgeIndex].node2);
+    {  // SafeString::toInt wants an int&; the field is a pathInt. Unchanged on a failed parse, as before.
+      int parsed = globalState.connections.paths[newBridgeIndex].node2;
+      buffer.toInt(parsed);
+      globalState.connections.paths[newBridgeIndex].node2 = parsed;
+    }
 
     if (debugFP) {
       Jerial.print("node2 = ");

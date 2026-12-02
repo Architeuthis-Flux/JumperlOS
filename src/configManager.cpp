@@ -114,6 +114,7 @@ const ConfigSectionDesc jlConfigSections[JLSECT_COUNT] = {
     { "top_oled",    "OLED",         "The top OLED: wiring, font, and boot behavior." },
     { "usb_cdc",     "USB CDC",      "USB serial port flow control quirks." },
     { "usb_audio",   "USB Audio",    "USB microphone streaming ADC channels to the host." },
+    { "micropython", "MicroPython",  "How much RAM MicroPython takes and what pauses while a script runs." },
 };
 
 // Old `[section] key` -> new home. Parsed transparently everywhere (file

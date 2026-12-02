@@ -72,7 +72,7 @@ static char* g_currently_editing_file = nullptr;
 
 // Python syntax highlighting
 const char* python_extensions[] = {".py", ".pyw", ".pyi", nullptr};
-const char* python_keywords[] = {
+static const char* const python_keywords[] = {
     "and", "as", "assert", "break", "class", "continue", "def", "del",
     "elif", "else", "except", "exec", "finally", "for", "from", "global",
     "if", "import", "in", "is", "lambda", "not", "or", "pass", "print",
@@ -702,7 +702,7 @@ void ekilo_update_syntax(EditorRow* row) {
     
     if (E.syntax == nullptr) return;
     
-    const char** keywords = E.syntax->keywords;
+    const char* const* keywords = E.syntax->keywords;
     const char* scs = E.syntax->singleline_comment_start;
     const char* mcs = E.syntax->multiline_comment_start;
     const char* mce = E.syntax->multiline_comment_end;

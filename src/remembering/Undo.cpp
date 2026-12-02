@@ -35,6 +35,7 @@ extern int netSlot;
 #include <string.h>
 #include <stdarg.h>
 #include <algorithm>
+#include <new>  // std::nothrow
 #include "hardware/structs/sio.h"
 
 #if UNDO_ENABLED
@@ -260,6 +261,24 @@ size_t g_persistBufBytes = 0;   // serialization scratch buffer size
 // undoPersistHistory()/undoRestore() fall back to a per-call alloc (best
 // effort, same as the old behavior).
 uint8_t* g_persistBuf = nullptr;
+
+// Index tables undoSerialize()/undoDeserialize() work in. They used to be
+// function statics sized for the PSRAM ceiling (256 entries each, ~7.4 KB of
+// .bss on every board) while a board without PSRAM persists 24 transactions
+// out of a 64-entry ring. Now one block, reserved in undoInit() beside
+// g_persistBuf: 256 entries from PSRAM when it is there, the ring's 64 from
+// the heap when it is not. g_scratchCap is the bound every index is checked
+// against; 0 (reservation failed) makes those checks fail closed, so nothing
+// is persisted or restored rather than anything being overrun.
+struct UndoBlobRef { uint32_t opIdx; int poolIdx; };
+size_t       g_scratchCap    = 0;
+size_t*      g_keptIdx       = nullptr;  // serialize: kept txns, newest first
+uint32_t*    g_budgetBlobOff = nullptr;  // serialize: blobs already budgeted
+uint32_t*    g_poolOff       = nullptr;  // serialize: blob pool, by arena offset
+UndoBlobRef* g_refs          = nullptr;  // deserialize: op -> pool index fixups
+uint32_t*    g_poolArenaOff  = nullptr;  // deserialize: pool index -> arena offset
+uint32_t*    g_poolArenaSize = nullptr;  // deserialize: pool index -> stored size
+bool*        g_poolSet       = nullptr;  // deserialize: pool index seen
 
 // Snapshot ring (single, not per-slot - clear-all snapshots are tagged
 // with the slot they were taken on via the SnapshotEntry.slot field).
@@ -1160,14 +1179,14 @@ size_t undoSerialize(uint8_t* buf, size_t cap) {
     // --- Select the newest reachable txns within the count + byte budget,
     //     walking backward from head. keptIdx[] holds them newest-first. The
     //     byte budget is measured in *text* bytes so it matches the file 1:1.
-    static size_t keptIdx[UNDO_PERSIST_MAX_TXNS];
-    static uint32_t budgetBlobOff[UNDO_PERSIST_MAX_TXNS];
+    size_t* const   keptIdx       = g_keptIdx;        // g_scratchCap entries each
+    uint32_t* const budgetBlobOff = g_budgetBlobOff;
     size_t nKept = 0;
     size_t nBudgetBlob = 0;
     size_t bytes = 0;
     size_t maxTxns  = g_persistMaxTxns  ? g_persistMaxTxns  : UNDO_PERSIST_MAX_TXNS;
     size_t maxBytes = g_persistMaxBytes ? g_persistMaxBytes : UNDO_PERSIST_MAX_BYTES;
-    if (maxTxns > UNDO_PERSIST_MAX_TXNS) maxTxns = UNDO_PERSIST_MAX_TXNS;
+    if (maxTxns > g_scratchCap) maxTxns = g_scratchCap;
     // [undo] max_saved_actions caps the persisted slice below the
     // PSRAM/SRAM budget picked in undoInit (the RAM ring is unaffected).
     {
@@ -1198,7 +1217,7 @@ size_t undoSerialize(uint8_t* buf, size_t cap) {
                     for (size_t k = 0; k < nBudgetBlob; k++)
                         if (budgetBlobOff[k] == off) { seen = true; break; }
                     if (seen) continue;
-                    if (nBudgetBlob < UNDO_PERSIST_MAX_TXNS)
+                    if (nBudgetBlob < g_scratchCap)
                         budgetBlobOff[nBudgetBlob++] = off;
                     uint32_t bodyLen = 0;
                     if (undoBlobBody(off, &bodyLen))
@@ -1232,7 +1251,7 @@ size_t undoSerialize(uint8_t* buf, size_t cap) {
     twPrintf(w, "\n");
 
     // Emit txns oldest-first, assigning blob-pool indices on first sight.
-    static uint32_t poolOff[UNDO_PERSIST_MAX_TXNS];
+    uint32_t* const poolOff = g_poolOff;
     size_t nPool = 0;
     for (int k = (int)nKept - 1; k >= 0; k--) {
         const UndoTxn& t = g_txns[keptIdx[k]];
@@ -1244,7 +1263,7 @@ size_t undoSerialize(uint8_t* buf, size_t cap) {
                 undoBlobBody(op.blob.blobOffset, nullptr)) {
                 for (size_t pi = 0; pi < nPool; pi++)
                     if (poolOff[pi] == op.blob.blobOffset) { poolIdx = (int)pi; break; }
-                if (poolIdx < 0 && nPool < UNDO_PERSIST_MAX_TXNS) {
+                if (poolIdx < 0 && nPool < g_scratchCap) {
                     poolOff[nPool] = op.blob.blobOffset;
                     poolIdx = (int)nPool++;
                 }
@@ -1348,13 +1367,12 @@ bool undoDeserialize(const uint8_t* buf, size_t len) {
     size_t txnCount = 0, opCount = 0;
     g_blobUsed = 0;
 
-    struct BlobRef { uint32_t opIdx; int poolIdx; };
-    static BlobRef  refs[UNDO_PERSIST_MAX_TXNS];
+    UndoBlobRef* const refs          = g_refs;   // g_scratchCap entries each
     size_t nRefs = 0;
-    static uint32_t poolArenaOff[UNDO_PERSIST_MAX_TXNS];
-    static uint32_t poolArenaSize[UNDO_PERSIST_MAX_TXNS];
-    static bool     poolSet[UNDO_PERSIST_MAX_TXNS];
-    for (size_t i = 0; i < UNDO_PERSIST_MAX_TXNS; i++) poolSet[i] = false;
+    uint32_t* const    poolArenaOff  = g_poolArenaOff;
+    uint32_t* const    poolArenaSize = g_poolArenaSize;
+    bool* const        poolSet       = g_poolSet;
+    for (size_t i = 0; i < g_scratchCap; i++) poolSet[i] = false;
 
     bool haveTxn = false;  // a txn header has been seen but not yet finalized
     auto finalizeTxn = [&]() {
@@ -1403,7 +1421,7 @@ bool undoDeserialize(const uint8_t* buf, size_t len) {
             p += blen;
             if (p < end && *p == '\r') p++;
             if (p < end && *p == '\n') p++;
-            if (idx >= UNDO_PERSIST_MAX_TXNS) continue;
+            if (idx >= g_scratchCap) continue;
             if (blen == 0) {
                 poolSet[idx] = true; poolArenaOff[idx] = 0; poolArenaSize[idx] = 0;
                 continue;
@@ -1485,9 +1503,9 @@ bool undoDeserialize(const uint8_t* buf, size_t len) {
         } else if (!strcmp(mnem, "x") || !strcmp(mnem, "r")) {
             op.type = (mnem[0] == 'x') ? UNDO_OP_CLEAR_ALL : UNDO_OP_BLOB_REPLACE;
             const char* at = strchr(rest, '@');
-            if (at && nRefs < UNDO_PERSIST_MAX_TXNS) {
+            if (at && nRefs < g_scratchCap) {
                 int pidx = atoi(at + 1);
-                if (pidx >= 0 && pidx < (int)UNDO_PERSIST_MAX_TXNS) {
+                if (pidx >= 0 && pidx < (int)g_scratchCap) {
                     refs[nRefs].opIdx   = (uint32_t)opCount;
                     refs[nRefs].poolIdx = pidx;
                     nRefs++;
@@ -1510,7 +1528,7 @@ bool undoDeserialize(const uint8_t* buf, size_t len) {
         int pidx = refs[i].poolIdx;
         uint32_t oi = refs[i].opIdx;
         if (oi >= opCount) continue;
-        if (pidx >= 0 && pidx < (int)UNDO_PERSIST_MAX_TXNS && poolSet[pidx]) {
+        if (pidx >= 0 && pidx < (int)g_scratchCap && poolSet[pidx]) {
             g_ops[oi].blob.blobOffset = poolArenaOff[pidx];
             g_ops[oi].blob.blobSize   = poolArenaSize[pidx];
         }
@@ -1760,6 +1778,29 @@ void undoInit(void) {
         Serial.printf("[Undo] WARN: persist scratch reserve of %u bytes failed "
                       "- will retry per-save (history may not persist under "
                       "heap pressure)\n", (unsigned)g_persistBufBytes);
+
+    // The serialize/deserialize index tables (see g_scratchCap). One block,
+    // widest element first so every table is aligned.
+    {
+        const size_t n = havePsram ? UNDO_PERSIST_MAX_TXNS : g_txnCap;
+        const size_t perEntry = sizeof(UndoBlobRef) + sizeof(size_t) +
+                                4 * sizeof(uint32_t) + sizeof(bool);
+        uint8_t* blk = (uint8_t*)undoAlloc(n * perEntry);
+        if (blk) {
+            g_refs          = (UndoBlobRef*)blk;  blk += n * sizeof(UndoBlobRef);
+            g_keptIdx       = (size_t*)blk;       blk += n * sizeof(size_t);
+            g_budgetBlobOff = (uint32_t*)blk;     blk += n * sizeof(uint32_t);
+            g_poolOff       = (uint32_t*)blk;     blk += n * sizeof(uint32_t);
+            g_poolArenaOff  = (uint32_t*)blk;     blk += n * sizeof(uint32_t);
+            g_poolArenaSize = (uint32_t*)blk;     blk += n * sizeof(uint32_t);
+            g_poolSet       = (bool*)blk;
+            g_scratchCap    = n;
+        } else {
+            Serial.printf("[Undo] WARN: index-table reserve of %u bytes failed "
+                          "- history will not persist this power cycle\n",
+                          (unsigned)(n * perEntry));
+        }
+    }
 
     g_opHead = g_opTail = 0;
     g_txnHead = g_txnTail = 0;
@@ -2778,11 +2819,20 @@ void undoToast(bool isRedo, const char* label, int actionLen) {
     undoSplitLabel(label, actionLen, action, sizeof(action), nodes, sizeof(nodes));
 
     // Build the toast as a retained oledgui scene graph (anchored Text
-    // elements) and render it into the framebuffer. A function-static
-    // OledScreen is reused across toasts so a hot undo/redo path pays no
-    // per-toast allocation; it is never registered with OledGui (we render it
-    // manually here), so the background render service never touches it.
-    static OledScreen toastScreen;
+    // elements) and render it into the framebuffer. One OledScreen is reused
+    // across toasts so a hot undo/redo path pays no per-toast allocation; it
+    // is never registered with OledGui (we render it manually here), so the
+    // background render service never touches it.
+    // It is created by the first toast and then kept, rather than sitting in
+    // .bss: 3.2 KB that a board which never undoes anything now keeps as heap.
+    // Core 0 only - the callers are the terminal's undo/redo commands and the
+    // probe button - so the pointer needs no guard. If the allocation fails on
+    // the very first toast there is simply no toast; the undo itself has
+    // already happened.
+    static OledScreen* toastScreenPtr = nullptr;
+    if (!toastScreenPtr) toastScreenPtr = new (std::nothrow) OledScreen();
+    if (!toastScreenPtr) return;
+    OledScreen& toastScreen = *toastScreenPtr;
     undoBuildToastScreen(toastScreen, tag, action, nodes);
 
     // Snapshot-aware hold: capture the pre-toast framebuffer FIRST, then

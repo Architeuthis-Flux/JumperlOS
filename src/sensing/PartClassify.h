@@ -48,4 +48,12 @@ const char* pinRoleName(PinRole r);
 // Honest LED color guess from Vf (overlapping bands are reported as such).
 const char* partLedColorGuess(float vf);
 
+// A PartResult as "key=value\n" fields (the text form in partdb/PartDb.h) -
+// what part_measure(), part_test() and parts_scan() hand to MicroPython.
+// rows/roles are parallel lists; the raw evidence rides along when the
+// session ran: map (3 leads, the 3x3 junction map row by row) or screen
+// (2 leads: vAB, iAB mA, vBA, iBA mA).
+#include <stddef.h>
+bool partResultFormat(const PartResult& r, char* out, size_t cap, size_t* len);
+
 #endif // PART_CLASSIFY_H

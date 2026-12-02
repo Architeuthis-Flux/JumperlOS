@@ -38,8 +38,22 @@
 #define MICROPY_HEAP_SIZE       (28 * 1024)
 #define MICROPY_HEAP_SIZE_PSRAM (28 * 1024)
 #else
-#define MICROPY_HEAP_SIZE       (94 * 1024)  // SRAM heap when no PSRAM
-#define MICROPY_HEAP_SIZE_PSRAM  (64 * 1024)  // Smaller SRAM heap when PSRAM provides extra GC space
+// V5 without PSRAM: this is the heap MicroPython STARTS with, not its limit.
+// It grows on demand (MICROPY_GC_SPLIT_HEAP_AUTO in mpconfigport.h) up to
+// whatever gc_get_max_new_split() in Python_Proper.cpp says the firmware can
+// spare, and gives the extra areas back when they empty or on a soft reset.
+// It used to be a fixed 94 KB taken at first use and never returned, which on
+// a no-PSRAM board left the C heap at its floor for everyone else, and
+// silently fell to 64 KB the day the firmware grew past it.
+// Measured on a V5 without PSRAM, 2026-11-26 (test/hil/test_mp_heap_growth.py
+// repeats it): init uses 5-7 KB of this first area, so one-liners and the
+// small examples never grow it; the limit was 112 KB in total on a board with
+// a handful of connections, and came back to exactly this after every one of
+// ten soft resets. micropython.mem_info() right after boot is the check: one
+// area means 32 KB is still enough for init, two means raise this.
+#define MICROPY_HEAP_SIZE       (32 * 1024)
+// With PSRAM the 8 MB region is added on top of this and nothing grows.
+#define MICROPY_HEAP_SIZE_PSRAM  (64 * 1024)
 #endif
 
 // ===========================================================================

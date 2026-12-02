@@ -5,12 +5,6 @@
 #if JL_USE_COMPRESSED_STARTUP_FRAMES
 #include "lib/uzlib/uzlib.h"
 
-// Max uzlib window bits we support for built-in assets.
-// Must be >= the --wbits used in generate_images_deflate.py.
-#ifndef JL_STARTUP_UZLIB_WBITS_MAX
-#define JL_STARTUP_UZLIB_WBITS_MAX 12
-#endif
-
 static bool jl_inflate_raw_deflate(const uint8_t *src, size_t src_len, uint8_t wbits,
                                    uint8_t *dst, size_t dst_len) {
   uzlib_uncomp_t d;
@@ -23,11 +17,13 @@ static bool jl_inflate_raw_deflate(const uint8_t *src, size_t src_len, uint8_t w
   d.dest_limit = dst + dst_len;
   d.checksum_type = UZLIB_CHKSUM_NONE;
 
-  // Single small static dictionary window; clamp caller's wbits to this.
-  static uint8_t window[1u << JL_STARTUP_UZLIB_WBITS_MAX];
-  const uint8_t eff_wbits = (wbits > JL_STARTUP_UZLIB_WBITS_MAX) ? JL_STARTUP_UZLIB_WBITS_MAX : wbits;
-  const size_t window_len = (size_t)1u << eff_wbits;
-  uzlib_uncompress_init(&d, window, (unsigned int)window_len);
+  // No dictionary window: the whole frame inflates into one contiguous
+  // buffer, so uzlib reads back-references straight out of the output
+  // (its dict_ring == NULL path, which also rejects an offset that points
+  // before dest_start). The 4 KB static window this used to keep bought
+  // nothing; wbits only matters to the compressor.
+  (void)wbits;
+  uzlib_uncompress_init(&d, NULL, 0);
 
   int res;
   do {

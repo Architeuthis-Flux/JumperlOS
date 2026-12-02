@@ -90,30 +90,32 @@ void appendField(char* buf, size_t& len, const char* sep, const char* text) {
 // single call site.
 constexpr int FIT_CACHE_ENTRIES = 4;
 constexpr size_t FIT_CACHE_TEXT = 24;
-// maxPt rides the cache key: the same string fit under different caps
-// resolves to different fonts.
+// maxPt and maxWidth ride the cache key: the same string fit under different
+// caps, or beside a hint tag and without one, resolves to different fonts.
 
 struct FitCacheEntry {
     char text[FIT_CACHE_TEXT];
     FontFamily family;
     int16_t font;
     uint8_t maxPt;
+    uint8_t maxWidth;
     bool valid;
 };
 FitCacheEntry fitCache[FIT_CACHE_ENTRIES] = {};
 int fitCacheNext = 0;
 
-int16_t bestFitFontFor(FontFamily family, const char* text, uint8_t maxPt = 10) {
+int16_t bestFitFontFor(FontFamily family, const char* text, uint8_t maxPt = 10,
+                       uint8_t maxWidth = 128) {
     if (text != nullptr) {
         for (int i = 0; i < FIT_CACHE_ENTRIES; i++) {
             if (fitCache[i].valid && fitCache[i].family == family &&
-                fitCache[i].maxPt == maxPt &&
+                fitCache[i].maxPt == maxPt && fitCache[i].maxWidth == maxWidth &&
                 strcmp(fitCache[i].text, text) == 0) {
                 return fitCache[i].font;
             }
         }
     }
-    uint8_t pt = FontManager::findBestFitPointSize(family, text, 128, maxPt, 6);
+    uint8_t pt = FontManager::findBestFitPointSize(family, text, maxWidth, maxPt, 6);
     int16_t font = (int16_t)FontManager::getFontForPointSize(family, pt);
     // TRUST, BUT MEASURE: findBestFitPointSize returns its FLOOR size when no
     // cut fits, and getFontForPointSize maps that to the family's NEAREST
@@ -123,10 +125,10 @@ int16_t bestFitFontFor(FontFamily family, const char* text, uint8_t maxPt = 10) 
     // (Kevin, 2026-09-01). If the chosen cut doesn't actually fit, step down
     // through the mono cuts, which go small enough for any reading this
     // panel shows.
-    if (FontManager::measureTextWidth(font, text) > 128) {
+    if (FontManager::measureTextWidth(font, text) > maxWidth) {
         int16_t mono7 =
             (int16_t)FontManager::getFontForPointSize(FONT_ANDALE_MONO, 7);
-        font = (FontManager::measureTextWidth(mono7, text) <= 128)
+        font = (FontManager::measureTextWidth(mono7, text) <= maxWidth)
                    ? mono7
                    : (int16_t)12;  // Andale Mono 5pt - ~21 chars, the floor
     }
@@ -140,6 +142,7 @@ int16_t bestFitFontFor(FontFamily family, const char* text, uint8_t maxPt = 10) 
         e.family = family;
         e.font = font;
         e.maxPt = maxPt;
+        e.maxWidth = maxWidth;
         e.valid = true;
     }
     return font;
@@ -493,6 +496,28 @@ void show(const char* name, int rowNode, const char* value, const char* value2,
     int16_t v1Font = haveV1 ? bestFitFontFor(fam, value, valueCap) : 0;
     int16_t v2Font = haveV2 ? bestFitFontFor(fam, value2, valueCap) : 0;
 
+    // The hint tag sits at the right end of the bottom value row, and the
+    // reading on that row has to clear it: a 12pt "HIGH" ran into "options?"
+    // (Kevin, 2026-11-23). `edge` is where the reading's ink may end - the
+    // tag's left edge (the renderer anchors it 5 px in from the right), less
+    // the first glyph's side bearing. The reading keeps its size and starts
+    // further left, only as far as it takes to leave a 4 px gap (HIGH and LOW
+    // must not come out different sizes; a row with the gap already sits
+    // exactly where it always has). It takes a smaller cut only when starting
+    // 2 px in would still touch the tag (a 12pt "FLOAT").
+    int8_t hintPad = 0;
+    if (haveHint) {
+        const char* text = haveV2 ? value2 : value;
+        int16_t& font = haveV2 ? v2Font : v1Font;
+        int edge = 128 - 5 - FontManager::measureTextWidth(labelFont, hint) - 2;
+        if (edge < 40) edge = 40;  // a tag that long is not a tag
+        if (FontManager::measureTextWidth(font, text) > edge - 3) {
+            font = bestFitFontFor(fam, text, valueCap, (uint8_t)(edge - 6));
+        }
+        int pad = edge - 4 - FontManager::measureTextWidth(font, text);
+        if (pad < 8) hintPad = (int8_t)((pad < 2) ? 2 : pad);
+    }
+
     OledTextRow rows[3] = {};
     int n = 0;
     rows[n].segs[0] = {nameText, nameFont, OLED_ALIGN_INHERIT};
@@ -530,6 +555,7 @@ void show(const char* name, int rowNode, const char* value, const char* value2,
         rows[n - 1].segs[1] = {hint, labelFont, OLED_ALIGN_RIGHT};
         rows[n - 1].segCount = 2;
         rows[n - 1].align = OLED_ALIGN_LEFT;
+        rows[n - 1].leftPad = hintPad;  // 0 = the default pad
     }
     // Top-anchored: header hugs the top edge, readings fill the remaining
     // height. rowGap 1 keeps the three-row stack inside 32px so the bottom

@@ -184,6 +184,12 @@ void deinitMicroPythonProper(void);
 
 // Single command execution for main.cpp
 bool initMicroPythonQuiet(bool preserve_interrupt_char = false);
+
+// How much RAM MicroPython has, can still take, and what else is holding the
+// C heap, as readable lines (the same text as jumperless.mem_report()).
+void mpMemoryReport(Print &out);
+size_t mpHeapTotalBytes(void);   // every heap area, tables included
+int mpHeapAreaCount(void);
 bool executeSinglePythonCommand(const char* command, char* result_buffer = nullptr, size_t buffer_size = 0);
 bool executePythonFileContent(const char* src);
 

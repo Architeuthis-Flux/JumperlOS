@@ -21,6 +21,8 @@
 #include "JumperlOS.h"
 #include "MpRemoteService.h"
 #include "SharedBuffer.h"  // For zero-copy transfer from Ekilo editor
+#include "HeapBudget.h"    // gc_get_max_new_split(): what MicroPython may grow into
+#include "GraphicOverlays.h"  // overlay pixel buffers, for the memory report
 #include "externVars.h"  // core-1 frame hold (holdCore1Frames / releaseCore1Frames)
 #include "micropythonExamples.h"  // For embedded Python scripts including ViperIDE reinit
 #include "RotaryEncoder.h"  // For clickwheel interrupt during script execution
@@ -567,6 +569,48 @@ extern "C" void mp_hal_stdout_tx_strn_cooked(const char *str, size_t len) {
 // gates on; read here to know when USBSer2 has no other consumer.
 extern "C" volatile int jl_vm_exec_depth;
 
+// The same depth counter for code run through pyexec (raw REPL on port 5).
+extern "C" volatile int jl_pyexec_depth;
+extern "C" mp_obj_t jl_new_system_exit(void);  // micropython_embed.c
+
+// THE INTERRUPT CHARACTER, SEEN WHEREVER IT IS IN THE QUEUE.
+//
+// check_stream_for_interrupt() below can only peek() at the first unread byte
+// of a port. While a script runs nobody reads port 5, so ANY byte ahead of a
+// Ctrl-C hid it until the script ended. Every host tool opens with CR before
+// its Ctrl-C ("\r\x03\x03"), which made the documented way to stop a script
+// the one sequence that could not stop it (bench, 2026-11-26: bare 0x03
+// stopped a loop in 0.3 s; CR+0x03, the tool's opener, and 'A'+0x03 all let it
+// run to its own 6 s deadline. An agent sent twelve Ctrl-Cs that morning to
+// no effect.)
+//
+// TinyUSB scans each received packet for one "wanted" character per port and
+// calls this when it finds it, wherever it sits in the FIFO. It can run in the
+// USB task's interrupt, so it does one thing: set the flag that
+// mp_hal_check_interrupt() turns into a KeyboardInterrupt at the next VM
+// hook. The byte itself stays queued; when the script has stopped the REPL
+// reads it as an ordinary Ctrl-C (clear the line), along with whatever was in
+// front of it.
+//
+// Gated on a script actually executing: hosts send Ctrl-C at the idle prompt
+// before every command, and a flag set then would kill the next script at its
+// first line (the exec-start hook also clears any stale request). And on
+// kbd_intr(-1), which is how a script that reads binary from the port says
+// 0x03 is data.
+static void mpArmInterruptChars(void) {
+  tud_cdc_n_set_wanted_char(0, (char)MP_INTERRUPT_CHAR_SERIAL);   // port 1: Ctrl-Q
+  tud_cdc_n_set_wanted_char(2, (char)MP_INTERRUPT_CHAR_USBSER2);  // port 5: Ctrl-C
+}
+
+extern "C" void tud_cdc_rx_wanted_cb(uint8_t itf, char wanted_char) {
+  if (itf != 0 && itf != 2) return;
+  if (wanted_char != (char)MP_INTERRUPT_CHAR_SERIAL &&
+      wanted_char != (char)MP_INTERRUPT_CHAR_USBSER2) return;
+  if (jl_vm_exec_depth <= 0 && jl_pyexec_depth <= 0) return;  // idle: the REPL's byte
+  if (keyboard_interrupt_char < 0) return;                    // script asked for raw bytes
+  mp_interrupt_requested = true;
+}
+
 // Static helper function to check a stream for interrupts
 // CRITICAL: Pass expected_interrupt_char for the stream being checked, not global keyboard_interrupt_char
 // This allows Serial (Ctrl+Q=17) and USBSer2 (Ctrl+C=3) to have different interrupt characters
@@ -629,7 +673,14 @@ static inline bool check_stream_for_interrupt(Stream* stream, uint32_t current_t
     // Schedule a SystemExit to unwind the VM immediately; the flag is then
     // handled (jl_soft_reboot) by the friendly-REPL outer loop in
     // enterMicroPythonREPLWithFile, or by MpRemoteService for raw REPL.
-    mp_sched_exception(MP_OBJ_FROM_PTR(&mp_type_SystemExit));
+    // An INSTANCE: this used to schedule the class object itself, and the
+    // first thing the unwinder does with a pending exception is
+    // get_native_exception(), which asserts it was handed an instance. On
+    // this (debug) build that assert aborted the board: Ctrl-D sent to a
+    // RUNNING script was a HardFault and a reboot every time (bench,
+    // 2026-11-26, crashlog abort site objexcept.c:121). mp_obj_new_exception
+    // falls back to the emergency exception object if the heap is full.
+    mp_sched_exception(jl_new_system_exit());
     last_interrupt_time = current_time;
     return true;
   }
@@ -860,32 +911,47 @@ static void runBootPyIfPresent(void) {
 // (measured during T2.1), so never leave less than 24 KB behind.
 static bool mpAllocHeap(void) {
   if (mp_heap) return true;
+  // [micropython] heap_kb picks the first area on a board without PSRAM. A
+  // nonsense value must never be the reason MicroPython won't start: clamp it
+  // to the range the config table allows and let the ladder below step down
+  // from there if even that does not fit.
+  int heapKb = jumperlessConfig.micropython.heap_kb;
+  if (heapKb < 16) heapKb = 16;
+  if (heapKb > 96) heapKb = 96;
   const size_t configured = jumperlessConfig.hardware.psram_installed
-      ? MICROPY_HEAP_SIZE_PSRAM : MICROPY_HEAP_SIZE;
+      ? MICROPY_HEAP_SIZE_PSRAM : (size_t)heapKb * 1024;
   // Per board: the V5's 24 KB is the calibrated figure above; the OG has
   // ~40 KB of C heap in total, and 12 KB left behind is what its file paths
   // fit in (BoardCaps::mpCHeapReserveKb).
   const size_t MP_HEAP_C_RESERVE = (size_t)board::currentBoard( ).caps.mpCHeapReserveKb * 1024;
-  const size_t rungs[] = {configured, 64 * 1024, 48 * 1024,
-                          32 * 1024,  24 * 1024, 16 * 1024};
-  for (size_t i = 0; i < sizeof(rungs) / sizeof(rungs[0]); i++) {
-    size_t sz = rungs[i];
-    if (sz > configured) continue;  // never grow past the configured size
-    size_t freeHeap = rp2040.getFreeHeap();
-    if (sz + MP_HEAP_C_RESERVE > freeHeap) continue;
-    unsigned char *p = (unsigned char *)malloc(sz);
-    if (!p) continue;  // fragmentation - try the next rung down
-    mp_heap = p;
-    mp_heap_size = sz;
-    heapMark("MicroPython GC heap");
-    if (sz < configured) {
-      // Port 1, deliberately: a port-3-only message is invisible in the
-      // normal terminal, which is why the original failure took SWD to find.
-      Serial.printf("[MP] GC heap: %d KB (configured %d KB doesn't fit; %d KB C heap left)\r\n",
-          (int)(sz / 1024), (int)(configured / 1024),
-          (int)(rp2040.getFreeHeap() / 1024));
+  // 4 KB steps down to a 16 KB floor. The ladder used to jump from the
+  // configured size straight to 64 KB, so a board ~0.5 KB short of the 94 KB
+  // rung ran on 64 KB - 30 KB lost to a rounding error (bench, 2026-11-26).
+  const size_t MP_HEAP_STEP = 4 * 1024, MP_HEAP_MIN = 16 * 1024;
+  const size_t freeAtStart = rp2040.getFreeHeap();
+  bool mallocMiss = false;  // a rung passed the free-total check, then malloc failed
+  for (size_t sz = configured;; sz = (sz > MP_HEAP_MIN + MP_HEAP_STEP) ? sz - MP_HEAP_STEP : MP_HEAP_MIN) {
+    unsigned char *p = nullptr;
+    if (sz + MP_HEAP_C_RESERVE <= (size_t)rp2040.getFreeHeap()) {
+      p = (unsigned char *)malloc(sz);
+      if (!p) mallocMiss = true;  // fragmentation - try the next rung down
     }
-    return true;
+    if (p) {
+      mp_heap = p;
+      mp_heap_size = sz;
+      heapMark("MicroPython GC heap");
+      if (sz < configured) {
+        // Port 1, deliberately: a port-3-only message is invisible in the
+        // normal terminal, which is why the original failure took SWD to find.
+        Serial.printf("[MP] GC heap: %d KB (configured %d KB doesn't fit: needs %d KB free, had %d KB%s; %d KB C heap left)\r\n",
+            (int)(sz / 1024), (int)(configured / 1024),
+            (int)((configured + MP_HEAP_C_RESERVE) / 1024), (int)(freeAtStart / 1024),
+            mallocMiss ? ", no contiguous block" : "",
+            (int)(rp2040.getFreeHeap() / 1024));
+      }
+      return true;
+    }
+    if (sz <= MP_HEAP_MIN) break;
   }
   // Once. MpRemoteService retries this every service pass until it succeeds,
   // and on an OG whose C heap is a kilobyte short that was ~200 copies of this
@@ -900,6 +966,169 @@ static bool mpAllocHeap(void) {
     global_mp_stream->println("[MP] FATAL: failed to allocate MicroPython heap - MicroPython disabled");
   }
   return false;
+}
+
+// How much RAM MicroPython may add to its heap right now (the port hook behind
+// MICROPY_GC_SPLIT_HEAP_AUTO; gc.c calls it when an allocation has failed even
+// after a collection, and gc.mem_free() adds it to the free-block count).
+// The answer is the shared budget in HeapBudget.h: everything above the C
+// heap floor, minus the editor's 24 KB transfer buffer until that exists - a
+// script that has grown the heap must not be the reason the editor can't open.
+// Whole 4 KB steps, and nothing under 8 KB: an area that small holds little
+// and just litters the C heap.
+// Deliberately no malloc probing in here: gc.mem_free() calls this, and if the
+// C heap turns out to have no contiguous block this size, MP_PLAT_ALLOC_HEAP
+// returns NULL and the script gets an ordinary MemoryError.
+// [micropython] in the config file sets the policy: heap_grow turns growing
+// off altogether, editor_reserve decides whether the editor's 24 KB is held
+// back, heap_max_kb caps the whole heap.
+size_t mpHeapTotalBytes(void) {
+  // Every area's whole span (allocation tables + pool). Walks the list only;
+  // gc_info() would call straight back into gc_get_max_new_split().
+  size_t total = 0;
+  for (mp_state_mem_area_t *a = &MP_STATE_MEM(area); a != NULL; a = a->next) {
+    total += (size_t)(a->gc_pool_end - a->gc_alloc_table_start);
+  }
+  return total;
+}
+
+int mpHeapAreaCount(void) {
+  int n = 0;
+  for (mp_state_mem_area_t *a = &MP_STATE_MEM(area); a != NULL; a = a->next) n++;
+  return n;
+}
+
+extern "C" size_t gc_get_max_new_split(void) {
+#if defined(OG_JUMPERLESS)
+  return 0;  // the OG's heap stays the fixed one: its C heap has nothing to lend
+#else
+  if (jumperlessConfig.hardware.psram_installed) return 0;  // 8 MB already
+  if (!jumperlessConfig.micropython.heap_grow) return 0;    // fixed heap by choice
+  size_t spare = heapSpareBytes();
+  if (jumperlessConfig.micropython.editor_reserve && !SharedBuffer::getInstance().allocated()) {
+    spare = spare > SHARED_BUFFER_SIZE ? spare - SHARED_BUFFER_SIZE : 0;
+  }
+  const int maxKb = jumperlessConfig.micropython.heap_max_kb;
+  if (maxKb > 0) {
+    const size_t cap = (size_t)maxKb * 1024, have = mpHeapTotalBytes();
+    const size_t room = cap > have ? cap - have : 0;
+    if (spare > room) spare = room;
+  }
+  spare &= ~(size_t)(4 * 1024 - 1);
+  return spare >= 8 * 1024 ? spare : 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Memory status: one table, read two ways.
+//
+// jl_mem_status_item() is the single source: (key, bytes-or-flag) pairs for
+// everything that decides how much RAM a script can have. jumperless
+// .mem_status() turns the table into a dict, mpMemoryReport() into the text
+// shown by jumperless.mem_report() and the memory debug page. Keys are part of
+// the scripting API - add at the end, don't rename.
+// ---------------------------------------------------------------------------
+extern "C" size_t jl_bridge_scratch_bytes(void);  // JumperlessMicroPythonAPI.cpp
+
+static size_t mpOverlayBufferBytes(void) {
+  size_t n = 0;
+  for (int i = 0; i < MAX_GRAPHIC_OVERLAYS; i++) {
+    if (graphicOverlayState.overlays[i].colors) n += MAX_OVERLAY_PIXELS * sizeof(uint32_t);
+  }
+  return n;
+}
+
+extern "C" int jl_mem_status_item(int index, const char **key, long *value) {
+  // gc_info() walks the heap, so take it once per pass (index 0) and reuse it.
+  static gc_info_t info;
+  static bool haveInfo = false;
+  if (index == 0) {
+    haveInfo = mp_initialized && mp_heap != nullptr;
+    if (haveInfo) gc_info(&info);
+  }
+  const bool psram = jumperlessConfig.hardware.psram_installed != 0;
+  const size_t canGrow = haveInfo ? gc_get_max_new_split() : 0;
+  const bool editorHeld = !psram && jumperlessConfig.micropython.editor_reserve &&
+                          jumperlessConfig.micropython.heap_grow &&
+                          !SharedBuffer::getInstance().allocated();
+  switch (index) {
+    case 0:  *key = "heap_total";      *value = haveInfo ? (long)info.total : 0; return 1;
+    case 1:  *key = "heap_used";       *value = haveInfo ? (long)info.used : 0; return 1;
+    case 2:  *key = "heap_free";       *value = haveInfo ? (long)info.free : 0; return 1;
+    case 3:  *key = "heap_areas";      *value = haveInfo ? mpHeapAreaCount() : 0; return 1;
+    case 4:  *key = "heap_can_grow";   *value = (long)canGrow; return 1;
+    case 5:  *key = "heap_limit";      *value = haveInfo ? (long)(info.total + canGrow) : 0; return 1;
+    case 6:  *key = "c_heap_total";    *value = (long)rp2040.getTotalHeap(); return 1;
+    case 7:  *key = "c_heap_free";     *value = (long)rp2040.getFreeHeap(); return 1;
+    case 8:  *key = "c_heap_floor";    *value = (long)heapFloorBytes(); return 1;
+    case 9:  *key = "editor_held_back"; *value = editorHeld ? (long)SHARED_BUFFER_SIZE : 0; return 1;
+    case 10: *key = "editor_buffer";   *value = SharedBuffer::getInstance().allocated()
+                                                  ? (long)SharedBuffer::getInstance().sharedBufferSize : 0; return 1;
+    case 11: *key = "overlay_buffers"; *value = (long)mpOverlayBufferBytes(); return 1;
+    case 12: *key = "api_scratch";     *value = (long)jl_bridge_scratch_bytes(); return 1;
+    case 13: *key = "psram";           *value = psram ? 1 : 0; return 1;
+    case 14: *key = "cfg_heap_kb";         *value = jumperlessConfig.micropython.heap_kb; return 1;
+    case 15: *key = "cfg_heap_grow";       *value = jumperlessConfig.micropython.heap_grow ? 1 : 0; return 1;
+    case 16: *key = "cfg_heap_max_kb";     *value = jumperlessConfig.micropython.heap_max_kb; return 1;
+    case 17: *key = "cfg_editor_reserve";  *value = jumperlessConfig.micropython.editor_reserve ? 1 : 0; return 1;
+    case 18: *key = "cfg_run_boot_py";     *value = jumperlessConfig.micropython.run_boot_py ? 1 : 0; return 1;
+    case 19: *key = "cfg_pause_net_scan";  *value = jumperlessConfig.micropython.pause_net_scan ? 1 : 0; return 1;
+    default: return 0;
+  }
+}
+
+// The same table as a few readable lines. `line` is called once per line (no
+// newline in the text) so the caller decides where it goes: MicroPython's
+// print for jumperless.mem_report(), Serial for the debug page.
+extern "C" void jl_mem_report(void (*line)(const char *text, void *ctx), void *ctx) {
+  long v[20] = {0};
+  const char *k = nullptr;
+  for (int i = 0; i < 20; i++) jl_mem_status_item(i, &k, &v[i]);
+  char b[128];
+  #define KB(x) (int)((x) / 1024), (int)((((x) % 1024) * 10) / 1024)
+  line("MicroPython memory", ctx);
+  if (v[0] == 0) {
+    line("  heap            not started yet (it is created the first time Python runs)", ctx);
+  } else {
+    snprintf(b, sizeof(b), "  heap now        %d.%d KB in %ld area%s   used %d.%d KB, free %d.%d KB",
+             KB(v[0]), v[3], v[3] == 1 ? "" : "s", KB(v[1]), KB(v[2]));
+    line(b, ctx);
+    if (v[13]) {
+      line("  growth          none: the PSRAM region is part of the heap already", ctx);
+    } else if (!v[15]) {
+      line("  growth          off ([micropython] heap_grow = false): this is the whole heap", ctx);
+    } else {
+      snprintf(b, sizeof(b), "  can grow by     %d.%d KB              limit %d.%d KB%s",
+               KB(v[4]), KB(v[5]), v[16] > 0 ? " (heap_max_kb)" : "");
+      line(b, ctx);
+    }
+  }
+  snprintf(b, sizeof(b), "  C heap          %d.%d KB free of %d.%d KB; the firmware keeps %d.%d KB of it",
+           KB(v[7]), KB(v[6]), KB(v[8]));
+  line(b, ctx);
+  if (v[9] > 0) {
+    snprintf(b, sizeof(b), "  held back       %d.%d KB for the text editor's buffer (editor_reserve; not allocated yet)", KB(v[9]));
+    line(b, ctx);
+  }
+  snprintf(b, sizeof(b), "  also allocated  editor buffer %d.%d KB, overlay pixels %d.%d KB, API scratch %d.%d KB",
+           KB(v[10]), KB(v[11]), KB(v[12]));
+  line(b, ctx);
+  snprintf(b, sizeof(b), "  [micropython]   heap_kb=%ld heap_grow=%s heap_max_kb=%ld editor_reserve=%s",
+           v[14], v[15] ? "true" : "false", v[16], v[17] ? "true" : "false");
+  line(b, ctx);
+  snprintf(b, sizeof(b), "                  run_boot_py=%s pause_net_scan=%s",
+           v[18] ? "true" : "false", v[19] ? "true" : "false");
+  line(b, ctx);
+  #undef KB
+}
+
+static void mpReportLineToSerial(const char *text, void *ctx) {
+  ((Print *)ctx)->print(text);
+  ((Print *)ctx)->print("\r\n");
+}
+
+void mpMemoryReport(Print &out) {
+  jl_mem_report(mpReportLineToSerial, &out);
 }
 
 bool initMicroPythonProper(Stream *stream, bool preserve_interrupt_char) {
@@ -983,7 +1212,18 @@ bool initMicroPythonProper(Stream *stream, bool preserve_interrupt_char) {
   addMicroPythonModules();
 
   // Execute user boot script if present (boot.py), like standard MicroPython boards
-  runBootPyIfPresent();
+  if (jumperlessConfig.micropython.run_boot_py) {
+    runBootPyIfPresent();
+  }
+
+  // Ask the USB stack to report the interrupt characters wherever they are in
+  // a port's queue (tud_cdc_rx_wanted_cb above).
+  mpArmInterruptChars();
+
+  // `from jumperless import *` grows the globals dict a step at a time and
+  // leaves every outgrown table behind (~8 KB of garbage for the 439 names).
+  // Collect now so the first script starts on a clean, unfragmented heap.
+  gc_collect();
 
   changeTerminalColor(replColors[11], true, global_mp_stream);
   //global_mp_stream->println("[MP] MicroPython initialized successfully");
@@ -2780,7 +3020,8 @@ void addJumperlessPythonFunctions(void) {
       "try:\n"
       "    import jumperless\n"
       "    #print('Native jumperless module available')\n"
-      "    funcs = [attr for attr in dir(jumperless) if not attr.startswith('_')]\n"
+      // (A `funcs = [... dir(jumperless) ...]` list used to be built here for a
+      // debug print and then left in globals: ~1.8 KB of GC heap, forever.)
       "    #print('Available functions: ' + str(funcs))\n"
       "    \n"
       "    # Import all jumperless functions into global namespace\n"
@@ -3084,9 +3325,11 @@ void printMicroPythonStatus(void) {
   global_mp_stream->println("\n=== MicroPython Status ===");
   global_mp_stream->printf("Initialized: %s\n", mp_initialized ? "Yes" : "No");
   global_mp_stream->printf("REPL Active: %s\n", mp_repl_active ? "Yes" : "No");
-  global_mp_stream->printf("Heap Size: %d bytes (max %d, PSRAM %s)\n",
-      (int)mp_heap_size, MICROPY_HEAP_SIZE,
-      jumperlessConfig.hardware.psram_installed ? "yes" : "no");
+  // mp_heap_size is the first area only; without PSRAM the heap grows from
+  // there on demand (gc.mem_free() below includes what it can still grow by).
+  global_mp_stream->printf("Heap Size: %d bytes to start (%s)\n",
+      (int)mp_heap_size,
+      jumperlessConfig.hardware.psram_installed ? "plus PSRAM" : "grows on demand");
 
   if (mp_initialized) {
     // Get memory info

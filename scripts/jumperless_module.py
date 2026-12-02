@@ -128,6 +128,22 @@ get_wavegen_wave = _native.get_wavegen_wave
 get_wavegen_amplitude = _native.get_wavegen_amplitude
 get_wavegen_offset = _native.get_wavegen_offset
 
+# ============================================================================
+# USB Audio Functions
+# ============================================================================
+usb_audio_setup = _native.usb_audio_setup
+audio_setup = _native.audio_setup
+usb_audio_enable = _native.usb_audio_enable
+usb_audio_disable = _native.usb_audio_disable
+usb_audio_teardown = _native.usb_audio_teardown
+usb_audio_is_enabled = _native.usb_audio_is_enabled
+usb_audio_active = _native.usb_audio_active
+usb_audio_status = _native.usb_audio_status
+audio_status = _native.audio_status
+usb_audio_set_range = _native.usb_audio_set_range
+usb_audio_set_rate = _native.usb_audio_set_rate
+usb_audio_save = _native.usb_audio_save
+
 # Waveform constants
 SINE = _native.SINE
 TRIANGLE = _native.TRIANGLE
@@ -148,6 +164,17 @@ nodes_clear = _native.nodes_clear
 is_connected = _native.is_connected
 nodes_save = _native.nodes_save
 nodes_has_changes = _native.nodes_has_changes
+nodes_discard = _native.nodes_discard
+
+# Undo / Redo / History
+undo = _native.undo
+redo = _native.redo
+history_position = _native.history_position
+history_size = _native.history_size
+history_label = _native.history_label
+history_jump = _native.history_jump
+history_snapshot = _native.history_snapshot
+history_snapshot_count = _native.history_snapshot_count
 
 # ============================================================================
 # Net Information Functions
@@ -166,7 +193,6 @@ get_net_info = _native.get_net_info
 
 # Net Info Aliases
 net_name = _native.net_name
-net_color = _native.net_color
 net_info = _native.net_info
 get_all_nets = _native.get_all_nets
 
@@ -204,12 +230,42 @@ place_part = _native.place_part
 remove_part = _native.remove_part
 list_parts = _native.list_parts
 guide_progress = _native.guide_progress
+remove_part_pin = _native.remove_part_pin
+parts_clear = _native.parts_clear
+
+# Part library
+partdb_list = _native.partdb_list
+partdb_find = _native.partdb_find
+partdb_i2c = _native.partdb_i2c
+partdb_place = _native.partdb_place
+
+# Parts tester (V5 only)
+parts_scan = _native.parts_scan
+part_test = _native.part_test
+part_measure = _native.part_measure
+part_identify = _native.part_identify
+part_resistance = _native.part_resistance
+part_capacitance = _native.part_capacitance
+part_iv = _native.part_iv
+part_identify_chip = _native.part_identify_chip
+part_fingerprint = _native.part_fingerprint
+part_vectors = _native.part_vectors
+part_run_vectors = _native.part_run_vectors
 
 # ============================================================================
 # Context Control
 # ============================================================================
 context_toggle = _native.context_toggle
 context_get = _native.context_get
+
+# ============================================================================
+# Background Callback and State Snapshot
+# ============================================================================
+bg_start = _native.bg_start
+bg_stop = _native.bg_stop
+bg_active = _native.bg_active
+get_state = _native.get_state
+set_state = _native.set_state
 
 # ============================================================================
 # OLED Display Functions
@@ -290,6 +346,7 @@ button_check = _native.button_check
 get_switch_position = _native.get_switch_position
 set_switch_position = _native.set_switch_position
 check_switch_position = _native.check_switch_position
+probe_autoconnect = _native.probe_autoconnect
 
 # Probe Switch Constants
 SWITCH_MEASURE = _native.SWITCH_MEASURE
@@ -530,9 +587,7 @@ GND_1_PAD = _native.GND_1_PAD
 NANO_GND_0 = _native.NANO_GND_0
 GND_0_PAD = _native.GND_0_PAD
 NANO_3V3 = _native.NANO_3V3
-VIN_3V3_PAD = _native.NANO_3V3
 NANO_5V = _native.NANO_5V
-VIN_5V_PAD = _native.NANO_5V
 
 # Nano digital pin pad constants
 D0_PAD = _native.D0_PAD
@@ -625,6 +680,14 @@ fs_cwd = _native.fs_cwd
 # JFS Filesystem Module
 # ============================================================================
 jfs = _native.jfs
+
+# ============================================================================
+# Fake GPIO
+# ============================================================================
+FakeGpioPin = _native.FakeGpioPin
+FakeGpioDisconnect = _native.FakeGpioDisconnect
+FAKE_GPIO_INPUT = _native.FAKE_GPIO_INPUT
+FAKE_GPIO_OUTPUT = _native.FAKE_GPIO_OUTPUT
 
 
 # ============================================================================
@@ -914,15 +977,24 @@ __all__ = [
     'set_wavegen_amplitude', 'set_wavegen_offset', 'start_wavegen', 'stop_wavegen',
     'get_wavegen_output', 'get_wavegen_freq', 'get_wavegen_wave',
     'get_wavegen_amplitude', 'get_wavegen_offset',
+
+    # USB Audio Functions
+    'usb_audio_setup', 'audio_setup', 'usb_audio_enable', 'usb_audio_disable', 'usb_audio_teardown',
+    'usb_audio_is_enabled', 'usb_audio_active', 'usb_audio_status', 'audio_status',
+    'usb_audio_set_range', 'usb_audio_set_rate', 'usb_audio_save',
     
     # Node Connection Functions
     'node', 'connect', 'disconnect', 'fast_connect', 'fast_disconnect', 'nodes_clear', 'is_connected',
     'nodes_save', 'nodes_discard', 'nodes_has_changes',
+
+    # Undo / Redo / History
+    'undo', 'redo', 'history_position', 'history_size', 'history_label',
+    'history_jump', 'history_snapshot', 'history_snapshot_count',
     
     # Net Information Functions
     'get_net_name', 'set_net_name', 'get_net_color', 'get_net_color_name', 'set_net_color', 'set_net_color_hsv',
     'get_num_nets', 'get_num_bridges', 'get_net_nodes', 'get_bridge', 'get_net_info', 'get_all_nets',
-    'net_name', 'net_color', 'net_info',
+    'net_name', 'net_info',
     
     # Path Query Functions
     'get_num_paths', 'get_path_info', 'get_all_paths', 'get_path_between',
@@ -936,9 +1008,17 @@ __all__ = [
 
     # Projects and Parts (guided placement)
     'load_project', 'place_part', 'remove_part', 'list_parts', 'guide_progress',
+    'remove_part_pin', 'parts_clear',
+    'partdb_list', 'partdb_find', 'partdb_i2c', 'partdb_place',
+    'parts_scan', 'part_test', 'part_measure', 'part_identify', 'part_resistance',
+    'part_capacitance', 'part_iv', 'part_identify_chip', 'part_fingerprint',
+    'part_vectors', 'part_run_vectors',
     
     # Context Control
     'context_toggle', 'context_get',
+
+    # Background Callback and State Snapshot
+    'bg_start', 'bg_stop', 'bg_active', 'get_state', 'set_state',
     
     # OLED Functions
     'oled_print', 'oled_clear', 'oled_show', 'oled_connect', 'oled_disconnect',
@@ -961,6 +1041,7 @@ __all__ = [
     
     # Probe Switch Functions
     'get_switch_position', 'set_switch_position', 'check_switch_position',
+    'probe_autoconnect',
     
     # Overlay Functions
     'overlay_set', 'overlay_clear', 'overlay_clear_all', 'overlay_set_pixel',
@@ -1044,7 +1125,7 @@ __all__ = [
     'NO_PAD', 'LOGO_PAD_TOP', 'LOGO_PAD_BOTTOM', 'GPIO_PAD', 'DAC_PAD', 'ADC_PAD',
     'BUILDING_PAD_TOP', 'BUILDING_PAD_BOTTOM',
     'NANO_VIN', 'VIN_PAD', 'NANO_RESET_0', 'RESET_0_PAD', 'NANO_RESET_1', 'RESET_1_PAD',
-    'NANO_GND_1', 'GND_1_PAD', 'NANO_GND_0', 'GND_0_PAD', 'NANO_3V3', 'VIN_3V3_PAD', 'NANO_5V', 'VIN_5V_PAD',
+    'NANO_GND_1', 'GND_1_PAD', 'NANO_GND_0', 'GND_0_PAD', 'NANO_3V3', 'NANO_5V',
     'D0_PAD', 'D1_PAD', 'D2_PAD', 'D3_PAD', 'D4_PAD', 'D5_PAD', 'D6_PAD', 'D7_PAD',
     'D8_PAD', 'D9_PAD', 'D10_PAD', 'D11_PAD', 'D12_PAD', 'D13_PAD', 'RESET_PAD', 'AREF_PAD',
     'A0_PAD', 'A1_PAD', 'A2_PAD', 'A3_PAD', 'A4_PAD', 'A5_PAD', 'A6_PAD', 'A7_PAD',

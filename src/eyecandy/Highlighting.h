@@ -82,7 +82,9 @@ public:
     bool shouldPersistHighlight(int node);
     bool wantsToHandleButtonPress(void);  // Returns true if button press should go to voltage adjustment
     int handleEncoderButtonPress(void);   // Returns 1 if handled, 0 if not
-    
+    bool gpioOptionsOffered(void);        // the GPIO click window is open (the card's "options?" tag)
+    void openGpioOptions(void);           // that pin's options carousel (or its owner's name)
+
 private:
     Highlighting();
     ~Highlighting() = default;

@@ -49,6 +49,7 @@ enum ConfigSectionId : uint8_t {
     JLSECT_top_oled,
     JLSECT_usb_cdc,
     JLSECT_usb_audio,
+    JLSECT_micropython,
     JLSECT_COUNT,
 };
 
@@ -468,6 +469,15 @@ const StringIntEntry statsPagesTable[] = {
     {"logo", 2},
 };
 const int statsPagesTableSize = sizeof(statsPagesTable) / sizeof(statsPagesTable[0]);
+
+// [clickwheel] pwm_freq_entry - how the GPIO PWM editor takes a frequency
+// (RoutableGpio.cpp): scroll = the accelerating wheel, digits = one digit at
+// a time
+const StringIntEntry pwmFreqEntryTable[] = {
+    {"scroll", 0},
+    {"digits", 1},
+};
+const int pwmFreqEntryTableSize = sizeof(pwmFreqEntryTable) / sizeof(pwmFreqEntryTable[0]);
 
 // [clickwheel] part_walk - how the encoder scroll walks a placed part's pins
 // (Highlighting.cpp walkPart): off = this side only, then the scan moves

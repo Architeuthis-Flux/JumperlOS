@@ -23,11 +23,18 @@
     "0xADAABAA1",
     "0x172C4358"
   ],
+  "i2c_scan.py": [
+    "0x935289EB"
+  ],
   "interaction_demo.py": [
     "0xB7072318",
     "0x85135235"
   ],
+  "iv_curve.py": [
+    "0x6E471B10"
+  ],
   "jumperless.py": [
+    "0x9FDC1D64",
     "0xE087762F",
     "0xF6FF4A6F",
     "0xAE6629EA",
@@ -38,6 +45,9 @@
     "0x843D1F2A"
   ],
   "jumperless.pyi": [
+    "0xA1C3BE60",
+    "0x9E27DEE2",
+    "0x0B0E2D56",
     "0xCDF87BB7",
     "0x84364A5A",
     "0x3AC5793C",
@@ -60,6 +70,12 @@
   "machine_pin_basics.py": [
     "0x5F1BD55C",
     "0x01D476DE"
+  ],
+  "memory_report.py": [
+    "0xDE17E34F"
+  ],
+  "net_report.py": [
+    "0xA4A28CE7"
   ],
   "node_connections.py": [
     "0x69692DB7",
@@ -90,12 +106,17 @@
     "0xCA1A418F"
   ],
   "oscilloscope.py": [
+    "0x7CF1A5BB",
     "0xE27BC796",
     "0xD2CABB55"
   ],
   "output_test.py": [
     "0xA3804673",
     "0xE0324632"
+  ],
+  "part_characterize.py": [
+    "0xDACE7511",
+    "0xF594D398"
   ],
   "pin_irq_basics.py": [
     "0x0F0D4858"
@@ -144,6 +165,9 @@
     "0x4FF594A8",
     "0x338E3F50",
     "0xAF5CFBD0"
+  ],
+  "voltage_logger.py": [
+    "0xBA4FF23C"
   ],
   "voltage_monitor.py": [
     "0x634FB59F",

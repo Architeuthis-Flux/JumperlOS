@@ -1147,8 +1147,8 @@ static bool runPythonScript( const String& fullPath ) {
         return false;
     }
     // Cap: the whole script is slurped into one heap String before exec, so
-    // refuse anything implausibly large (matches writeStringToFile's 64KB cap)
-    // instead of letting a big binary exhaust the heap.
+    // refuse anything implausibly large instead of letting a big binary
+    // exhaust the heap.
     size_t scriptSize = f.size( );
     if ( scriptSize > 64 * 1024 ) {
         safeFileClose( f, false );
@@ -3378,15 +3378,15 @@ bool writeStringToFile( const char* filename, const char* content ) {
         return false;
     }
 
-    // Check memory availability and file size limits
+    // The content is streamed in 256-byte chunks from where it already lives
+    // (every caller passes a flash literal), so a write costs the same heap at
+    // any length: the open's FIL (4.2 KB on V5, ~56 bytes on OG's FF_FS_TINY)
+    // plus FatFS's LFN scratch. That is why the floor is fixed and there is no
+    // length cap - a full disk is reported by the write loop below.
+    const size_t writeHeapFloor = 8 * 1024;
     size_t freeHeap = rp2040.getFreeHeap( );
-    if ( freeHeap < contentLength + 2048 ) { // Need content size + 2KB overhead
-        addFilesystemMessage( "ERROR: Not enough memory to write file (" + String( contentLength / 1024 ) + "KB needed)", 196 );
-        return false;
-    }
-
-    if ( contentLength > 64 * 1024 ) { // Limit individual files to 64KB
-        addFilesystemMessage( "ERROR: File too large (" + String( contentLength / 1024 ) + "KB, max 64KB)", 196 );
+    if ( freeHeap < writeHeapFloor ) {
+        addFilesystemMessage( "ERROR: Not enough memory to write " + String( filename ) + " (" + String( freeHeap / 1024 ) + "KB free, " + String( writeHeapFloor / 1024 ) + "KB needed)", 196 );
         return false;
     }
 
@@ -3473,6 +3473,12 @@ static const ExampleInfo examples[] = {
 #if defined(INCLUDE_USB_AUDIO_MIC) && USB_AUDIO_ENABLE
         { "/python_scripts/examples/usb_audio_mic.py", USB_AUDIO_MIC_PY, "usb_audio_mic.py", USB_AUDIO_MIC_PY_HASHES, USB_AUDIO_MIC_PY_HASH_COUNT },
 #endif
+// V5 only: the chip measurements it is built on (part_fingerprint,
+// part_run_vectors) refuse on the OG, so there it would write a record with
+// nothing measured in it.
+#if defined(INCLUDE_PART_CHARACTERIZE) && !defined(OG_JUMPERLESS)
+        { "/python_scripts/examples/part_characterize.py", PART_CHARACTERIZE_PY, "part_characterize.py", PART_CHARACTERIZE_PY_HASHES, PART_CHARACTERIZE_PY_HASH_COUNT },
+#endif
 #ifdef INCLUDE_ASYNC_READ
         { "/python_scripts/examples/async_read.py", ASYNC_READ_PY, "async_read.py", ASYNC_READ_PY_HASHES, ASYNC_READ_PY_HASH_COUNT },
 #endif
@@ -3554,6 +3560,23 @@ static const ExampleInfo examples[] = {
 // have silently stopped provisioning excel_listener too
 #ifdef INCLUDE_EXCEL_LISTENER
         { "/python_scripts/examples/excel_listener.py", EXCEL_LISTENER_PY, "excel_listener.py", EXCEL_LISTENER_PY_HASHES, EXCEL_LISTENER_PY_HASH_COUNT },
+#endif
+#ifdef INCLUDE_MEMORY_REPORT
+        { "/python_scripts/examples/memory_report.py", MEMORY_REPORT_PY, "memory_report.py", MEMORY_REPORT_PY_HASHES, MEMORY_REPORT_PY_HASH_COUNT },
+#endif
+#ifdef INCLUDE_NET_REPORT
+        { "/python_scripts/examples/net_report.py", NET_REPORT_PY, "net_report.py", NET_REPORT_PY_HASHES, NET_REPORT_PY_HASH_COUNT },
+#endif
+#ifdef INCLUDE_VOLTAGE_LOGGER
+        { "/python_scripts/examples/voltage_logger.py", VOLTAGE_LOGGER_PY, "voltage_logger.py", VOLTAGE_LOGGER_PY_HASHES, VOLTAGE_LOGGER_PY_HASH_COUNT },
+#endif
+// These two name the RP2350 pins behind GPIO_1/GPIO_2 and the V5's DAC/ADC
+// layout, and have not been tried on an OG.
+#if defined(INCLUDE_I2C_SCAN) && !defined(OG_JUMPERLESS)
+        { "/python_scripts/examples/i2c_scan.py", I2C_SCAN_PY, "i2c_scan.py", I2C_SCAN_PY_HASHES, I2C_SCAN_PY_HASH_COUNT },
+#endif
+#if defined(INCLUDE_IV_CURVE) && !defined(OG_JUMPERLESS)
+        { "/python_scripts/examples/iv_curve.py", IV_CURVE_PY, "iv_curve.py", IV_CURVE_PY_HASHES, IV_CURVE_PY_HASH_COUNT },
 #endif
     };
 

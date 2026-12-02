@@ -66,7 +66,35 @@ static void partsIdentifyChip(int baseRow, int width, int* gndRow, int* vddRow,
                               ChipIdentify* out);
 static int partsConfirmOne(const char* verb, const char* what,
                            const char* detail, uint32_t rgb = 0);
+static void partsHlIdent(int baseRow, int width, int gndRow, int vddRow,
+                         const ChipIdentify& ident);
 static bool partsAutoAborted = false;   // the scan-flow abort latch
+
+// ---- Headless twins (MicroPython) -----------------------------------------
+// A script has no hands. While one of the *Headless entry points at the
+// bottom of this file is on the stack, every wait primitive answers itself
+// from this mask instead of sitting on the wheel / probe / serial. The guard
+// lives IN the primitives (partsConfirmYesNo, partsConfirmOne, partsPicker,
+// partsWaitForPress, partsTapForRow), so a flow that grows a new prompt is
+// covered without anyone remembering this block. Abort (any press, any
+// serial byte) still works through partsAutoAbortCheck - a 30 s scan a
+// script started can be stopped from the board.
+enum : uint8_t {
+    PARTS_HL_ON = 0x01,        // headless at all
+    PARTS_HL_ADD = 0x02,       // "add ...?" -> yes
+    PARTS_HL_IDENTIFY = 0x04,  // "identify ...? powers it briefly" -> yes
+    PARTS_HL_WIRE = 0x08,      // "wire ... to GPIOs?" -> yes
+    PARTS_HL_ASSIGN = 0x10,    // "assign <name>?" -> yes
+};
+static uint8_t s_headless = 0;
+static const char* s_hlPick = nullptr;   // the Test picker's one landing
+// The report a headless run fills in (the text form in partdb/PartDb.h).
+static char* s_hlOut = nullptr;
+static size_t s_hlCap = 0, s_hlLen = 0;
+static int s_hlStatus = 0;
+static int s_hlPlaced = 0;
+#define HLF(...) do { if (s_hlOut != nullptr) \
+    (void)partTextAppendf(s_hlOut, s_hlCap, &s_hlLen, __VA_ARGS__); } while (0)
 
 // The user's wiring the auto scan LIFTS for its measurements (restored in
 // one refresh at the end). File scope: while it is lifted, everything that
@@ -325,6 +353,19 @@ static int partsPicker(const char* levelTag, const char* header, int count,
                        int startIdx) {
     if (count <= 0) return -1;
     int idx = (startIdx >= 0 && startIdx < count) ? startIdx : 0;
+    if (s_headless) {
+        // Test's picker lands once on the named part, then leaves; a
+        // "Which?" takes the preselected stop when the caller said yes to
+        // placing, and skips the finding otherwise.
+        if (strcmp(levelTag, "test") == 0) {
+            const char* want = s_hlPick;
+            s_hlPick = nullptr;
+            for (int i = 0; want != nullptr && i < count; i++)
+                if (strcmp(s_title[i], want) == 0) return i;
+            return -1;
+        }
+        return (s_headless & (PARTS_HL_ADD | PARTS_HL_ASSIGN)) ? idx : -1;
+    }
     bool needsDraw = true;
     unsigned long lastShowRequest = 0;
 
@@ -403,6 +444,7 @@ static int partsPicker(const char* levelTag, const char* header, int count,
 static int partsTapForRow(const PartDbRecord& rec, const char* signal = nullptr,
                           int step = 0, int total = 0,
                           const int* usedRows = nullptr, int nUsed = 0) {
+    if (s_headless) return -2;   // nobody to tap - bail like a serial byte
     b.clear();
     b.print(rec.ledName, PARTS_HEADER_COLOR, 0xFFFFFF, 0, 0, 1);
     char lineBuf[16];
@@ -1000,6 +1042,7 @@ static int partsBuildClassList(uint8_t cls) {
 // other byte = -1 (the picker's exit convention - callers treat it as
 // "stop prompting me").
 int partsConfirmYesNo(const char* text) {
+    if (s_headless) return 0;   // partsConfirmOne answers the ones it knows
     if (oled.oledConnected) {
         oled.resetMultiLineSmallText();
         oled.showMultiLineSmallText(text);
@@ -1727,6 +1770,7 @@ done:
 // button or encoder click/hold continue, a serial byte exits the whole app
 // (the picker convention). Returns 0 = continue, -2 = exit.
 static int partsWaitForPress(void) {
+    if (s_headless) return -2;   // "leave" - the reading is in the report
     encoderButtonState = IDLE;
     lastButtonEncoderState = IDLE;
     unsigned long lastShowRequest = millis();
@@ -2258,6 +2302,8 @@ void partsTestLauncher(void) {
             Serial.print(p.name);
             Serial.print(" display=");
             Serial.println(alive == 1 ? "alive" : (alive == 0 ? "quiet" : "unbound"));
+            HLF("kind=display\nalive#=%d\nframes#=%lu\n", alive,
+                (unsigned long)frames);
             char l1[24], l2[24];
             if (alive == 1) {
                 snprintf(l1, sizeof(l1), "alive");
@@ -2316,6 +2362,24 @@ void partsTestLauncher(void) {
                 if (res.status != 0) { Serial.print(" status="); Serial.print((int)res.status); }
                 if (res.lifted > 0) { Serial.print(" lifted="); Serial.print((int)res.lifted); }
                 Serial.println();
+                if (s_hlOut != nullptr) {
+                    // the three junction readings the verdict is made of,
+                    // and the verdict (present = one of them is a diode drop)
+                    float e[3] = {res.jmap[0][1], res.jmap[0][2], res.jmap[1][2]};
+                    bool present = false;
+                    if (res.status == 0 && res.nRows == 3) {
+                        for (int k = 0; k < 3; k++)
+                            if (e[k] < 1.1f) present = true;
+                    } else if (res.status == 0 &&
+                               (res.type == PartType::DIODE ||
+                                res.type == PartType::ZENER)) {
+                        present = res.value < 1.1f;
+                    }
+                    HLF("kind=seated\nstatus#=%d\nlifted#=%d\npresent#=%d\n"
+                        "esd~[]=%.2f,%.2f,%.2f\n", (int)res.status,
+                        (int)res.lifted, present ? 1 : 0, (double)e[0],
+                        (double)e[1], (double)e[2]);
+                }
                 char l1[24], l2[24] = "";
                 if (res.status != 0) {
                     snprintf(l1, sizeof(l1), (res.status == -3) ? "too wired" : "busy");
@@ -2384,6 +2448,7 @@ void partsTestLauncher(void) {
                 ChipIdentify ident;
                 partsIdentifyChip(base, w, &cp.gndRow, &cp.vddRow, &ident);
                 partsAutoAborted = false;
+                partsHlIdent(base, w, cp.gndRow, cp.vddRow, ident);
                 if (ident.nPass == 0) {
                     Serial.println("  no candidate's vectors match - it "
                                    "stays generic");
@@ -2433,6 +2498,7 @@ void partsTestLauncher(void) {
                 oldName[sizeof(oldName) - 1] = '\0';
                 jl_remove_part(oldName);   // p is dead past this line
                 if (partsCommitPlacement(rec, &p1, 1)) {
+                    HLF("assigned=%s\n", rec.id);
                     Serial.print("\r\nPARTID reassigned ");
                     Serial.print(oldName);
                     Serial.print(" -> ");
@@ -2444,6 +2510,7 @@ void partsTestLauncher(void) {
                 pick = 0;   // the list just changed under the picker
                 continue;
             }
+            HLF("kind=unsupported\n");
             Serial.println("\r\nPARTID test unsupported for this part yet");
             if (oled.oledConnected)
                 oled.clearPrintShow("can't test\nthis one yet", 2, true, true, true);
@@ -2623,6 +2690,11 @@ void partsTestLauncher(void) {
                 }
             }
         }
+        if (s_hlOut != nullptr) {
+            HLF("kind=part\n");
+            (void)partResultFormat(res, s_hlOut, s_hlCap, &s_hlLen);
+            HLF("pins_unverified#=%d\n", p.pinsUnverified ? 1 : 0);
+        }
         if (bjtCard) {
             partsShowBjtResult(p, res);
         } else if (diodeCard) {
@@ -2689,6 +2761,7 @@ static bool partsAutoAbortCheck(void) {
     return partsAutoAborted;
 }
 static void partsPrintAborted(void) {
+    s_hlStatus = -1;   // stopped by a press / a serial byte
     Serial.print("auto scan stopped (");
     Serial.print(partsAutoAbortCause != nullptr ? partsAutoAbortCause : "?");
     Serial.println(")");
@@ -3586,7 +3659,13 @@ static int partsFreeGpios(int* out, int maxOut) {
 // says nothing about the part.
 static int partsRunVectorSet(const PartDbVectorSet& vs, int baseRow,
                              int nPins, bool rotated, int gndRow, int vddRow,
-                             bool use5V, int* failStepOut, float* iccOut) {
+                             bool use5V, int* failStepOut, float* iccOut,
+                             uint16_t* capGot = nullptr,
+                             uint16_t* capUndef = nullptr) {
+    // capGot != nullptr = a CAPTURE run (part_run_vectors): every output is
+    // read at every step and recorded - bit o of capGot[s] = outPins[o]
+    // read HIGH, bit o of capUndef[s] = it sat in the 1.4-2.2 V gap - and
+    // nothing is judged. Same fixture, same safety, same teardown.
     if (failStepOut) *failStepOut = -1;
     if (iccOut) *iccOut = -1.0f;
     if (vs.numIn > 9 || vs.numOut > 16) return -1;
@@ -3814,7 +3893,7 @@ static int partsRunVectorSet(const PartDbVectorSet& vs, int baseRow,
             break;
         }
         for (int o = 0; o < vs.numOut && verdict == 1; o++) {
-            if (!((vs.outCare[s] >> o) & 1)) continue;
+            if (capGot == nullptr && !((vs.outCare[s] >> o) & 1)) continue;
             int row = partsChipPinRow(baseRow, nPins, rotated, vs.outPins[o]);
             moveRead(row);
             partsPaintRow(row, 0x101014);   // the output under the meter
@@ -3825,6 +3904,16 @@ static int partsRunVectorSet(const PartDbVectorSet& vs, int baseRow,
             // L up to 1.4V: an output sinking a physically-wired LED sat
             // at ~1.0V on the bench; the 1.4-2.2 gap still refuses garbage
             int got = (v > 2.2f) ? 1 : (v < 1.4f) ? 0 : -1;
+            if (capGot != nullptr) {
+                if (got == 1) capGot[s] |= (uint16_t)(1u << o);
+                if (got < 0 && capUndef != nullptr)
+                    capUndef[s] |= (uint16_t)(1u << o);
+                // what it read, in the input colours: warm high, blue low
+                partsPaintRow(row, got == 1 ? 0x1E1C00
+                                   : got == 0 ? 0x000418 : 0x2A0004);
+                requestLedShow(2);
+                continue;
+            }
             partsPaintRow(row, (got == want) ? 0x002006 : 0x2A0004);
             requestLedShow(2);
             if (got != want) {
@@ -4715,6 +4804,15 @@ static int partsConfirmOne(const char* verb, const char* what,
         Serial.print(detail);
     }
     if (rgb) partsTermReset();
+    if (s_headless) {
+        uint8_t need = (strcmp(verb, "add") == 0) ? PARTS_HL_ADD
+                     : (strcmp(verb, "identify") == 0) ? PARTS_HL_IDENTIFY
+                     : (strcmp(verb, "wire") == 0) ? PARTS_HL_WIRE
+                     : (strcmp(verb, "assign") == 0) ? PARTS_HL_ASSIGN : 0;
+        int ans = (s_headless & need) ? 1 : 0;
+        Serial.println(ans ? "  yes (script)" : "  no (script)");
+        return ans;
+    }
     Serial.println("  (y/n)");
     Serial.flush();
     return partsConfirmYesNo(t);
@@ -4882,6 +4980,7 @@ void partsAutoLauncher(void) {
 
     int found = partScanCensus(flags, v0, v1, partsAutoAbortCheck, partsScanViz);
     if (found == -6) {
+        s_hlStatus = -6;
         Serial.println("no clean measurement lane - every free ADC"
                        " reads driven (unwire the ADCs, or unpower whatever"
                        " feeds them) - scan aborted");
@@ -4891,6 +4990,7 @@ void partsAutoLauncher(void) {
         goto adone;
     }
     if (found < 0) {
+        s_hlStatus = -2;
         Serial.println("auto scan busy - try again in a moment");
         if (oled.oledConnected)
             oled.clearPrintShow("scan busy\ntry again", 2, true, true, true);
@@ -4910,6 +5010,7 @@ void partsAutoLauncher(void) {
         for (int r = 1; r <= 60; r++)
             if (flags[r] == 0 || flags[r] == 1) pokeable++;
         if (found > 8 && pokeable > 0 && found * 10 >= pokeable * 7) {
+            s_hlStatus = -4;   // the board reads powered
             Serial.print("\r\nimplausible: ");
             Serial.print(found);
             Serial.print(" of ");
@@ -5898,6 +5999,7 @@ void partsAutoLauncher(void) {
             Serial.print(line);
             partsTermReset();
             Serial.println();
+            HLF("lines+=%s\n", line);
             if (!noiseLine && shown < 2 &&
                 sumLen + strlen(line) + 2 < sizeof(summary)) {
                 sumLen += (size_t)snprintf(summary + sumLen, sizeof(summary) - sumLen,
@@ -5914,6 +6016,51 @@ void partsAutoLauncher(void) {
             int nPlaceable = nAddable + nChipF + (i2cModule.valid ? 1 : 0) +
                              (dispFound.valid ? 1 : 0) +
                              (sipFound.valid ? 1 : 0);
+            if (s_hlOut != nullptr) {
+                // close the summary record (the "lines" above are its
+                // first fields), then one record per finding
+                HLF("kind=scan\nseconds#=%lu\nhits#=%d\nflags#[]=",
+                    (unsigned long)((millis() - scanT0) / 1000), found);
+                for (int r = 1; r <= 60; r++)
+                    HLF("%s%d", r > 1 ? "," : "", (int)flags[r]);
+                HLF("\n");
+                for (int q = 0; q < nAddable; q++) {
+                    HLF("\nkind=part\n");
+                    if (s_hlOut != nullptr)
+                        (void)partResultFormat(addable[q], s_hlOut, s_hlCap,
+                                               &s_hlLen);
+                }
+                for (int q = 0; q < nChipF; q++)
+                    HLF("\nkind=chip\nbase_row#=%d\nwidth#=%d\npackage=dip%d\n"
+                        "gnd_row#=%d\nvdd_row#=%d\n",
+                        chipBase[q], chipWidth[q], 2 * chipWidth[q],
+                        chipGnd[q], chipVdd[q]);
+                if (i2cModule.valid)
+                    HLF("\nkind=i2c\naddr#=%d\ngnd_row#=%d\nvdd_row#=%d\n"
+                        "sda_row#=%d\nscl_row#=%d\n",
+                        (int)i2cModule.addr, i2cModule.gnd, i2cModule.vdd,
+                        i2cModule.sda, i2cModule.scl);
+                if (dispFound.valid) {
+                    HLF("\nkind=display\ncommon_row#=%d\ncommon_anode#=%d\n"
+                        "rows#[]=", dispFound.common,
+                        dispFound.commonAnode ? 1 : 0);
+                    for (int t = 0; t < dispFound.n; t++)
+                        HLF("%s%d", t ? "," : "", dispFound.rows[t]);
+                    HLF("\n");
+                }
+                if (sipFound.valid) {
+                    HLF("\nkind=module\nlo_row#=%d\nhi_row#=%d\ngnd_row#=%d\n"
+                        "vdd_row#=%d\ncandidates[]=", sipFound.lo, sipFound.hi,
+                        sipFound.gndRow, sipFound.vddRow);
+                    for (int t = 0; t < sipFound.nCand; t++)
+                        HLF("%s%s", t ? "," : "",
+                            partdb_records[sipFound.candRec[t]].id);
+                    HLF("\npin1_rows#[]=");
+                    for (int t = 0; t < sipFound.nCand; t++)
+                        HLF("%s%d", t ? "," : "", (int)sipFound.candPin1[t]);
+                    HLF("\n");
+                }
+            }
             Serial.print("auto scan done in ");
             Serial.print((millis() - scanT0) / 1000);
             if (nPlaceable > 0) {
@@ -5941,7 +6088,9 @@ void partsAutoLauncher(void) {
             // part, not all or nothing"): every placeable finding gets its
             // own yes/no (the shared gesture set), the display's question
             // is "wire it", and a stray serial byte ends the pass early.
-            if (nPlaceable > 0 && !partsAutoAborted) {
+            if (nPlaceable > 0 && !partsAutoAborted &&
+                (!s_headless ||
+                 (s_headless & (PARTS_HL_ADD | PARTS_HL_WIRE)))) {
                 Serial.print("\r\nadd confirm n=");
                 Serial.println(nPlaceable);
                 Serial.flush();
@@ -6164,6 +6313,7 @@ void partsAutoLauncher(void) {
                         partsPlaceSipModule(sipFound, pick)) placed++;
                     partsScanStageRepaint();   // no stale picker glyphs
                 }
+                s_hlPlaced = placed;
                 if (placed > 0) {
                     partLabels.requestRun();
                     if (oled.oledConnected) {
@@ -6215,4 +6365,227 @@ adone:
     requestLedShow(-1);
     Serial.println();
     oled.showJogo32h();
+}
+
+// ============================================================================
+// Headless entry points (MicroPython) - contract: PartsApp.h
+// ============================================================================
+// The launchers above are the implementation; these run them (or their
+// cores) with s_headless set, so the wait primitives answer themselves and
+// the findings land in the caller's buffer as text records.
+
+// The launcher's own writes stop this far short of the buffer's end, so the
+// record a wrapper appends afterwards (status, placed) always fits.
+static const size_t PARTS_HL_RESERVE = 48;
+
+static void partsHlBegin(uint8_t mask, char* out, size_t cap) {
+    s_headless = (uint8_t)(PARTS_HL_ON | mask);
+    s_hlOut = out;
+    s_hlCap = (cap > PARTS_HL_RESERVE) ? cap - PARTS_HL_RESERVE : 0;
+    s_hlLen = 0;
+    s_hlStatus = 0;
+    s_hlPlaced = 0;
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    partsAutoAborted = false;
+    partsAutoAbortCause = nullptr;
+}
+
+static void partsHlEnd(void) {
+    s_headless = 0;
+    s_hlOut = nullptr;
+    s_hlCap = 0;
+    s_hlPick = nullptr;
+    partsAutoAborted = false;   // never leave the latch set for the next call
+    partsAutoAbortCause = nullptr;
+}
+
+// A chip identification as one record: the resolved rails, the measured
+// fingerprint, and one entry per candidate whose vectors were run (parallel
+// lists). pin1_rows is where pin 1 sits for that candidate - the row
+// partdb_place() wants.
+static void partsHlIdent(int baseRow, int width, int gndRow, int vddRow,
+                         const ChipIdentify& ident) {
+    if (s_hlOut == nullptr) return;
+    HLF("kind=chip\nbase_row#=%d\nwidth#=%d\npackage=dip%d\ngnd_row#=%d\n"
+        "vdd_row#=%d\nfingerprint=%s\n", baseRow, width, 2 * width, gndRow,
+        vddRow, ident.fp);
+    HLF("candidates[]=");
+    for (int i = 0; i < ident.nTried; i++)
+        HLF("%s%s", i ? "," : "", partdb_records[ident.res[i].recIdx].id);
+    HLF("\nverdicts[]=");
+    for (int i = 0; i < ident.nTried; i++) {
+        const VectorIdentifyResult& v = ident.res[i];
+        if (v.verdict == 1) HLF("%spass", i ? "," : "");
+        else if (v.verdict == 0 && v.failStep == -2) HLF("%sfail@icc", i ? "," : "");
+        else if (v.verdict == 0) HLF("%sfail@%d", i ? "," : "", (int)v.failStep);
+        else HLF("%srefused", i ? "," : "");
+    }
+    HLF("\nrotated#[]=");
+    for (int i = 0; i < ident.nTried; i++)
+        HLF("%s%d", i ? "," : "", (int)ident.res[i].rotated);
+    HLF("\npin1_rows#[]=");
+    for (int i = 0; i < ident.nTried; i++)
+        HLF("%s%d", i ? "," : "",
+            partsChipPinRow(baseRow, 2 * width, ident.res[i].rotated != 0, 1));
+    HLF("\nicc_mA~[]=");
+    for (int i = 0; i < ident.nTried; i++) {
+        if (ident.res[i].icc10 < 0) HLF("%s-1", i ? "," : "");
+        else HLF("%s%d.%d", i ? "," : "", ident.res[i].icc10 / 10,
+                 ident.res[i].icc10 % 10);
+    }
+    HLF("\nmatches[]=");
+    for (int i = 0, k = 0; i < ident.nTried; i++) {
+        if (ident.res[i].verdict != 1) continue;
+        HLF("%s%s", k++ ? "," : "", partdb_records[ident.res[i].recIdx].id);
+    }
+    HLF("\n");
+}
+
+static bool partsDipSpanOk(int baseRow, int width) {
+    int nPins = 2 * width;
+    return baseRow >= 31 && baseRow <= 60 && width >= 2 &&
+           nPins <= MAX_PART_PINS && baseRow + width - 1 <= 60;
+}
+
+int partsPlaceFromDb(const char* idOrAlias, const int* rows, int nRows,
+                     char* nameOut, size_t nameCap) {
+    if (nameOut != nullptr && nameCap > 0) nameOut[0] = '\0';
+    const PartDbRecord* rec = partdbFindByName(idOrAlias);
+    if (rec == nullptr) return -1;
+    if (!partdbPlaceableHere(*rec)) return -2;
+    const PartDbPinout& po = *partdbPinoutOf(*rec);
+    // the three shapes partsCommitPlacement takes: pin 1's row, an axial
+    // part's two ends, or one row per listed pin of a SIP record
+    bool shapeOk = (nRows == 1) ||
+                   (po.footprint == PARTDB_FOOT_AXIAL2 && nRows == 2) ||
+                   (po.footprint == PARTDB_FOOT_SIP && nRows == (int)po.numPins);
+    if (rows == nullptr || !shapeOk) return -3;
+    for (int i = 0; i < nRows; i++)
+        if (rows[i] < 1 || rows[i] > 60) return -3;
+    partsHlBegin(0, nullptr, 0);
+    bool ok = partsCommitPlacement(*rec, rows, nRows);
+    partsHlEnd();
+    if (!ok) return -4;   // the reason is on serial: PARTDB place refused
+    if (nameOut != nullptr && nameCap > 0 && globalState.parts.numParts > 0) {
+        strncpy(nameOut,
+                globalState.parts.parts[globalState.parts.numParts - 1].name,
+                nameCap - 1);
+        nameOut[nameCap - 1] = '\0';
+    }
+    return 0;
+}
+
+int partsScanHeadless(bool place, bool wire, char* out, size_t cap) {
+    if (out == nullptr || cap < 2 * PARTS_HL_RESERVE) return -1;
+    partsHlBegin((uint8_t)((place ? (PARTS_HL_ADD | PARTS_HL_IDENTIFY) : 0) |
+                           (wire ? PARTS_HL_WIRE : 0)),
+                 out, cap);
+    partsAutoLauncher();
+    int st = s_hlStatus;
+    // an early exit (busy, powered, stopped) never closed the summary record
+    if (strstr(out, "kind=scan\n") == nullptr) HLF("kind=scan\n");
+    s_hlCap = cap;   // the reserve is for exactly this
+    // "\n\n": if the report filled the buffer part way through a record,
+    // this must still start a record of its own, not ride on the cut one
+    // (the reader skips the empty record a clean ending leaves)
+    HLF("\n\nkind=scan_end\nstatus#=%d\nplaced#=%d\n", st, s_hlPlaced);
+    partsHlEnd();
+    return st;
+}
+
+int partsTestHeadless(const char* name, bool assign, char* out, size_t cap) {
+    if (name == nullptr || out == nullptr || cap < 2 * PARTS_HL_RESERVE) return -1;
+    int idx = globalState.parts.findByName(name);
+    if (idx < 0 || !globalState.parts.parts[idx].placed) return -1;
+    static char pick[16];   // the picker compares against this after the
+    strncpy(pick, name, sizeof(pick) - 1);   // parts table may have shifted
+    pick[sizeof(pick) - 1] = '\0';
+    partsHlBegin((uint8_t)(PARTS_HL_IDENTIFY | (assign ? PARTS_HL_ASSIGN : 0)),
+                 out, cap);
+    s_hlPick = pick;
+    HLF("name=%s\n", pick);
+    partsTestLauncher();
+    partsHlEnd();
+    return 0;
+}
+
+int partsIdentifyChipHeadless(int baseRow, int width, int gndRow, int vddRow,
+                              char* out, size_t cap) {
+    if (out == nullptr || cap < 2 * PARTS_HL_RESERVE) return -1;
+    if (!partsDipSpanOk(baseRow, width)) return -1;
+    partsHlBegin(0, out, cap);
+    int wasMenu = inClickMenu;
+    inClickMenu = 1;   // the identify paints rows - keep the net render off them
+    static ChipIdentify ident;
+    partsIdentifyChip(baseRow, width, &gndRow, &vddRow, &ident);
+    int st = partsAutoAborted ? -1 : 0;
+    partsHlIdent(baseRow, width, gndRow, vddRow, ident);
+    // rails = 0: no row read like this chip's ground, so nothing was run
+    HLF("rails#=%d\n", (ident.fp[0] != '\0' || ident.nTried > 0) ? 1 : 0);
+    s_hlCap = cap;
+    HLF("status#=%d\n", st);
+    inClickMenu = wasMenu;
+    b.clear();
+    requestLedShow(-1);
+    partsHlEnd();
+    return st;
+}
+
+int partsRunVectorsRaw(int baseRow, int width, int gndRow, int vddRow,
+                       bool rotated, bool use5V, const uint8_t* inPins,
+                       int nIn, const uint8_t* outPins, int nOut,
+                       const uint16_t* inBits, int nSteps, uint16_t* gotOut,
+                       uint16_t* undefOut, float* iccOut) {
+    if (iccOut != nullptr) *iccOut = -1.0f;
+    if (!partsDipSpanOk(baseRow, width)) return -2;
+    int nPins = 2 * width;
+    if (gndRow < 1 || gndRow > 60 || vddRow < 1 || vddRow > 60 ||
+        gndRow == vddRow)
+        return -2;
+    if (inPins == nullptr || outPins == nullptr || inBits == nullptr ||
+        gotOut == nullptr || undefOut == nullptr)
+        return -2;
+    if (nIn < 0 || nIn > 9 || nOut < 1 || nOut > 16 || nSteps < 1 ||
+        nSteps > PARTS_VEC_MAX_STEPS)
+        return -2;
+    // a pin is driven OR read, never both, and never a supply pin
+    for (int i = 0; i < nIn + nOut; i++) {
+        int pin = (i < nIn) ? inPins[i] : outPins[i - nIn];
+        if (pin < 1 || pin > nPins) return -2;
+        int row = partsChipPinRow(baseRow, nPins, rotated, pin);
+        if (row == gndRow || row == vddRow) return -2;
+        for (int j = 0; j < i; j++) {
+            int other = (j < nIn) ? inPins[j] : outPins[j - nIn];
+            if (other == pin) return -2;
+        }
+    }
+    static uint16_t zeros[PARTS_VEC_MAX_STEPS];   // nothing expected, nothing cared
+    memset(zeros, 0, sizeof(zeros));
+    memset(gotOut, 0, sizeof(uint16_t) * (size_t)nSteps);
+    memset(undefOut, 0, sizeof(uint16_t) * (size_t)nSteps);
+    PartDbVectorSet vs;
+    vs.supply = use5V ? PARTDB_VEC_SUPPLY_5V : PARTDB_VEC_SUPPLY_3V3;
+    vs.numIn = (uint8_t)nIn;
+    vs.numOut = (uint8_t)nOut;
+    vs.numSteps = (uint8_t)nSteps;
+    vs.iccMin10 = 0;
+    vs.iccMax10 = 0;
+    vs.inPins = inPins;
+    vs.outPins = outPins;
+    vs.inBits = inBits;
+    vs.outBits = zeros;
+    vs.outCare = zeros;
+
+    partsHlBegin(0, nullptr, 0);
+    int wasMenu = inClickMenu;
+    inClickMenu = 1;
+    int verdict = partsRunVectorSet(vs, baseRow, nPins, rotated, gndRow,
+                                    vddRow, use5V, nullptr, iccOut, gotOut,
+                                    undefOut);
+    if (partsAutoAborted) verdict = -1;
+    inClickMenu = wasMenu;
+    b.clear();
+    requestLedShow(-1);
+    partsHlEnd();
+    return (verdict == 1) ? 0 : -1;
 }

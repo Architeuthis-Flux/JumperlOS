@@ -1248,8 +1248,13 @@ static char* s_allPathsScratch = nullptr;
 static char* s_fsReadScratch = nullptr;
 static char* s_overlayScratch = nullptr;
 
+static size_t s_bridgeScratchBytes = 0;  // what the slots below hold, for the memory report
+
 static char* bridgeScratch( char** slot, size_t size ) {
-    if ( *slot == nullptr ) *slot = (char*)malloc( size );
+    if ( *slot == nullptr ) {
+        *slot = (char*)malloc( size );
+        if ( *slot != nullptr ) s_bridgeScratchBytes += size;
+    }
     if ( *slot != nullptr ) ( *slot )[ 0 ] = '\0';
     return *slot;
 }
@@ -1258,6 +1263,11 @@ void jl_bridge_free_scratches( void ) {
     free( s_allPathsScratch ); s_allPathsScratch = nullptr;
     free( s_fsReadScratch );   s_fsReadScratch = nullptr;
     free( s_overlayScratch );  s_overlayScratch = nullptr;
+    s_bridgeScratchBytes = 0;
+}
+
+extern "C" size_t jl_bridge_scratch_bytes( void ) {
+    return s_bridgeScratchBytes;
 }
 
 // Get all active paths as a formatted string
@@ -2274,6 +2284,18 @@ extern "C" int jl_remove_part_pin( const char* name, const char* pinName,
     return 0;
 }
 
+// The parts calls' ONE text buffer. Everything from list_parts() down to
+// parts_scan() formats its answer here and the MicroPython wrapper turns it
+// into Python objects before the next call can start (one REPL, core 0),
+// so they share it - on the OG this is the 640 bytes list_parts() always
+// had, not a second buffer.
+#if defined( OG_JUMPERLESS )
+#define JL_PART_TEXT_CAP 640
+#else
+#define JL_PART_TEXT_CAP 4096
+#endif
+static char jlPartText[ JL_PART_TEXT_CAP ];
+
 int jl_get_num_parts( void ) {
     return globalState.parts.numParts;
 }
@@ -2311,10 +2333,12 @@ static const char* partRecordSafe( const char* s, char* out, size_t outLen ) {
 }
 
 const char* jl_get_part_info( int idx ) {
+    // the shared parts buffer, capped to what this record always had
+    char* partBuffer = jlPartText;
 #if defined( OG_JUMPERLESS )
-    static char partBuffer[ 640 ]; // RP2040: scarce SRAM, MAX_PART_PINS is 16
+    const size_t partBufferCap = 640; // RP2040: scarce SRAM, MAX_PART_PINS is 16
 #else
-    static char partBuffer[ 1024 ];
+    const size_t partBufferCap = 1024;
 #endif
     partBuffer[ 0 ] = '\0';
 
@@ -2335,7 +2359,7 @@ const char* jl_get_part_info( int idx ) {
     // 0 and the caller falls back to `value`).
     // jl_list_parts_func() splits this record positionally - keep the two in
     // step, and keep the pins list LAST (it is the only ';'-joined field).
-    int pos = snprintf( partBuffer, sizeof( partBuffer ), "%s|%s|%s|%d|%s%u|%d|%s|%.6g|",
+    int pos = snprintf( partBuffer, partBufferCap, "%s|%s|%s|%d|%s%u|%d|%s|%.6g|",
                         partRecordSafe( p.name, safeName, sizeof( safeName ) ),
                         partRecordSafe( p.typeStr, safeType, sizeof( safeType ) ),
                         partRecordSafe( p.value, safeValue, sizeof( safeValue ) ),
@@ -2348,10 +2372,10 @@ const char* jl_get_part_info( int idx ) {
                         (double)p.measuredOhms );
 
     for ( int j = 0; j < p.numPins && j < MAX_PART_PINS; j++ ) {
-        if ( pos < 0 || pos > (int)sizeof( partBuffer ) - 48 ) break;
+        if ( pos < 0 || pos > (int)partBufferCap - 48 ) break;
         const PartPin& pin = p.pins[ j ];
         char safePin[ 12 ];   // PartPin::name[12]
-        pos += snprintf( partBuffer + pos, sizeof( partBuffer ) - pos, "%s%s,%d,%d,%s",
+        pos += snprintf( partBuffer + pos, partBufferCap - pos, "%s%s,%d,%d,%s",
                          ( j == 0 ) ? "" : ";",
                          partRecordSafe( pin.name, safePin, sizeof( safePin ) ),
                          partPinNode( p, pin ),
@@ -2596,6 +2620,252 @@ const char* jl_part_vectors( int baseRow, int width, int gndRow, int vddRow ) {
     return vecBuffer;
 #endif // OG_JUMPERLESS
 }
+
+// ---------------------------------------------------------------------------
+// The parts library and the parts tester, for MicroPython. Every function
+// below answers in the text form documented in partdb/PartDb.h (fields
+// "key=value\n", a blank line between records) and the wrappers in
+// modules/jumperless/modjumperless.c turn that into dicts and lists.
+// ---------------------------------------------------------------------------
+#define JL_PT( ... ) (void)partTextAppendf( jlPartText, sizeof( jlPartText ), &len, __VA_ARGS__ )
+
+// partdb_find(name): one library record by id or alias. NULL = not there.
+const char* jl_partdb_find( const char* name ) {
+    const PartDbRecord* r = partdbFindByName( name );
+    if ( r == nullptr ) return nullptr;
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    const bool withVectors = false;   // it cannot run them, and 640 B is tight
+#else
+    const bool withVectors = true;
+#endif
+    // 16 bytes held back so the truncation note itself always fits
+    if ( !partdbFormatRecord( *r, jlPartText, sizeof( jlPartText ) - 16, &len,
+                              withVectors ) )
+        JL_PT( "truncated#=1\n" );
+    return jlPartText;
+}
+
+// partdb_list([class]): the ids come straight out of flash, one at a time -
+// no buffer could hold the whole library on the OG.
+int jl_partdb_count( void ) {
+    return (int)partdbNumRecords( );
+}
+const char* jl_partdb_id_at( int idx, int* classOut ) {
+    const PartDbRecord* r = ( idx >= 0 ) ? partdbRecordAt( (uint16_t)idx ) : nullptr;
+    if ( r == nullptr ) return nullptr;
+    if ( classOut != nullptr ) *classOut = (int)r->partClass;
+    return r->id;
+}
+int jl_partdb_class_by_name( const char* name ) {
+    return partdbClassByName( name );
+}
+
+// partdb_i2c(addr): which library records answer at this address, the one
+// that should be asked first (lowest probe_order) first.
+int jl_partdb_i2c( int addr, const char** idsOut, int maxOut ) {
+    if ( addr < 0 || addr > 127 || idsOut == nullptr || maxOut < 1 ) return 0;
+    const PartDbRecord* recs[ 8 ];
+    if ( maxOut > 8 ) maxOut = 8;
+    int n = partdbCandidatesForI2cAddr( (uint8_t)addr, recs, maxOut );
+    for ( int i = 0; i < n; i++ ) idsOut[ i ] = recs[ i ]->id;
+    return n;
+}
+
+// partdb_place(id, rows): place a library part. Returns the placed part's
+// name, NULL when refused (*errOut says why - see partsPlaceFromDb).
+const char* jl_partdb_place( const char* id, const int* rows, int nRows,
+                             int* errOut ) {
+    static char placedName[ 16 ];
+    int rc = partsPlaceFromDb( id, rows, nRows, placedName, sizeof( placedName ) );
+    if ( errOut != nullptr ) *errOut = rc;
+    return ( rc == 0 ) ? placedName : nullptr;
+}
+
+// parts_clear(): remove every placed part. Returns how many went.
+int jl_parts_clear( void ) {
+    return partsClearAllRecords( true );
+}
+
+// part_measure(row1, row2 [, row3]): part_identify's measurement as fields
+// instead of one line - the type, the value, and the raw evidence.
+const char* jl_part_measure( int row1, int row2, int row3 ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)row1; (void)row2; (void)row3;
+    JL_PT( "type=UNKNOWN\nstatus#=-2\n" );
+#else
+    PartResult res = ( row3 > 0 ) ? identifyThreeLead( row1, row2, row3 )
+                                  : identifyTwoLead( row1, row2 );
+    (void)partResultFormat( res, jlPartText, sizeof( jlPartText ), &len );
+#endif
+    return jlPartText;
+}
+
+#if !defined( OG_JUMPERLESS )
+// One two-row session for the raw readings below. Begin lifts whatever is
+// wired to the rows and parks the rails and probe power; End puts it all back.
+static ScanSession jlRawSession;
+static int jlRawBegin( int rowA, int rowB, size_t* lenIo ) {
+    size_t len = *lenIo;
+    int rows[ 2 ] = { rowA, rowB };
+    int rc = partScanBegin( jlRawSession, rows, 2 );
+    if ( rc < 0 ) JL_PT( "status#=%d\n", rc );
+    *lenIo = len;
+    return rc;
+}
+#endif
+
+// part_resistance(row_a, row_b): two-point Kelvin resistance.
+const char* jl_part_resistance( int rowA, int rowB ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)rowA; (void)rowB;
+    JL_PT( "status#=-2\n" );
+#else
+    if ( jlRawBegin( rowA, rowB, &len ) < 0 ) return jlPartText;
+    float ohms = 0.0f, lin = 0.0f;
+    bool ok = partScanResistance( jlRawSession, 0, 1, &ohms, &lin );
+    int lifted = jlRawSession.nLift;
+    partScanEnd( jlRawSession );
+    JL_PT( "status#=0\nmeasured#=%d\nohms~=%.6g\nlinearity~=%.4g\nlifted#=%d\n",
+           ok ? 1 : 0, (double)ohms, (double)lin, lifted );
+#endif
+    return jlPartText;
+}
+
+// part_capacitance(row_a, row_b): is a capacitor there, and how big.
+const char* jl_part_capacitance( int rowA, int rowB ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)rowA; (void)rowB;
+    JL_PT( "status#=-2\n" );
+#else
+    if ( jlRawBegin( rowA, rowB, &len ) < 0 ) return jlPartText;
+    float farads = 0.0f, tauMs = 0.0f;
+    bool present = partScanCapMeasure( jlRawSession, 0, 1, &farads, &tauMs );
+    int lifted = jlRawSession.nLift;
+    partScanEnd( jlRawSession );
+    JL_PT( "status#=0\npresent#=%d\nfarads~=%.6g\ntau_ms~=%.4g\nlifted#=%d\n",
+           present ? 1 : 0, (double)farads, (double)tauMs, lifted );
+#endif
+    return jlPartText;
+}
+
+// part_iv(row_a, row_b, mA [, v_max]): one point of the part's curve. DAC0
+// is raised on row_a (row_b returns through the shunt) until the current
+// reaches mA or the drive reaches v_max; volts is Kelvin, across the part.
+const char* jl_part_iv( int rowA, int rowB, float targetMa, float vMax ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)rowA; (void)rowB; (void)targetMa; (void)vMax;
+    JL_PT( "status#=-2\n" );
+#else
+    // the session's own limit is 10 mA and the drive tops out at 6.5 V
+    if ( !( targetMa > 0.0f ) || targetMa > 10.0f || !( vMax > 0.0f ) ) {
+        JL_PT( "status#=-1\n" );
+        return jlPartText;
+    }
+    if ( jlRawBegin( rowA, rowB, &len ) < 0 ) return jlPartText;
+    float v = 0.0f, i = 0.0f;
+    bool reached = partScanServo( jlRawSession, 0, 1, targetMa, vMax, &v, &i );
+    int lifted = jlRawSession.nLift;
+    partScanEnd( jlRawSession );
+    JL_PT( "status#=0\nreached#=%d\nvolts~=%.4f\nmA~=%.4f\nlifted#=%d\n",
+           reached ? 1 : 0, (double)v, (double)i, lifted );
+#endif
+    return jlPartText;
+}
+
+// parts_scan([place [, wire]]): Parts > Auto Scan, findings as records.
+const char* jl_parts_scan( int place, int wire ) {
+#if defined( OG_JUMPERLESS )
+    (void)place; (void)wire;
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+    JL_PT( "kind=scan\n\nkind=scan_end\nstatus#=-2\nplaced#=0\n" );
+#else
+    (void)partsScanHeadless( place != 0, wire != 0, jlPartText,
+                             sizeof( jlPartText ) );
+#endif
+    return jlPartText;
+}
+
+// part_test(name [, assign]): Parts > Test Part on one placed part.
+// NULL = no placed part by that name.
+const char* jl_part_test( const char* name, int assign ) {
+#if defined( OG_JUMPERLESS )
+    (void)assign;
+    if ( globalState.parts.findByName( name ) < 0 ) return nullptr;
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+    JL_PT( "name=%s\nkind=unsupported\nstatus#=-2\n", name );
+    return jlPartText;
+#else
+    if ( partsTestHeadless( name, assign != 0, jlPartText,
+                            sizeof( jlPartText ) ) < 0 )
+        return nullptr;
+    return jlPartText;
+#endif
+}
+
+// part_identify_chip(base_row, width [, gnd_row, vdd_row]): rails, clamp
+// fingerprint and library vectors in one call. POWERS THE CHIP.
+const char* jl_part_identify_chip( int baseRow, int width, int gndRow,
+                                   int vddRow ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)baseRow; (void)width; (void)gndRow; (void)vddRow;
+    JL_PT( "kind=chip\nstatus#=-2\n" );
+#else
+    if ( partsIdentifyChipHeadless( baseRow, width, gndRow, vddRow, jlPartText,
+                                    sizeof( jlPartText ) ) < 0 &&
+         jlPartText[ 0 ] == '\0' )
+        JL_PT( "kind=chip\nstatus#=-1\n" );   // a bad span never got a record
+#endif
+    return jlPartText;
+}
+
+// part_run_vectors(...): drive the caller's input steps into a dipN and
+// report what every output read. POWERS THE CHIP.
+const char* jl_part_run_vectors( int baseRow, int width, int gndRow, int vddRow,
+                                 int rotated, int use5V, const uint8_t* inPins,
+                                 int nIn, const uint8_t* outPins, int nOut,
+                                 const uint16_t* inBits, int nSteps ) {
+    size_t len = 0;
+    jlPartText[ 0 ] = '\0';
+#if defined( OG_JUMPERLESS )
+    (void)baseRow; (void)width; (void)gndRow; (void)vddRow; (void)rotated;
+    (void)use5V; (void)inPins; (void)nIn; (void)outPins; (void)nOut;
+    (void)inBits; (void)nSteps;
+    JL_PT( "status#=-2\n" );
+#else
+    static uint16_t got[ PARTS_VEC_MAX_STEPS ], undef[ PARTS_VEC_MAX_STEPS ];
+    float icc = -1.0f;
+    int rc = partsRunVectorsRaw( baseRow, width, gndRow, vddRow, rotated != 0,
+                                 use5V != 0, inPins, nIn, outPins, nOut, inBits,
+                                 nSteps, got, undef, &icc );
+    // -2 from the runner is bad arguments: the house status for that is -1,
+    // and its own -1 (refused / stopped, reason on serial) becomes -7
+    JL_PT( "status#=%d\nsupply~=%s\nicc_mA~=%.2f\n",
+           rc == 0 ? 0 : ( rc == -2 ? -1 : -7 ), use5V ? "5" : "3.3", (double)icc );
+    if ( rc == 0 ) {
+        JL_PT( "outputs#[]=" );
+        for ( int s = 0; s < nSteps; s++ ) JL_PT( "%s%u", s ? "," : "", (unsigned)got[ s ] );
+        JL_PT( "\nundefined#[]=" );
+        for ( int s = 0; s < nSteps; s++ ) JL_PT( "%s%u", s ? "," : "", (unsigned)undef[ s ] );
+        JL_PT( "\n" );
+    }
+#endif
+    return jlPartText;
+}
+#undef JL_PT
 
 // OLED Functions
 static int default_oled_text_size = 2; // Default to size 2

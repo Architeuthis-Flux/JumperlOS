@@ -25,7 +25,8 @@ extern int gpioNet[50];
 extern uint32_t gpioReadingColors[50];  // 10 real + 8 fake out + 32 fake in
 
 // PWM state tracking
-extern float gpioPWMFrequency[10];
+extern float gpioPWMFrequency[10];   // the REQUEST; what the pin makes of it is gpioPwmRealFrequency()
+float gpioPwmRealFrequency(int gpioIdx); // the frequency really on the pin - show this one
 extern float gpioPWMDutyCycle[10];
 extern bool gpioPWMEnabled[10];
 

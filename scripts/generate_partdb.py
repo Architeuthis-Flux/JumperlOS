@@ -1189,7 +1189,43 @@ def self_test():
     assert v["in_pins"] == [7, 11] and v["out_pins"] == [3]
 
 
+def check_files(paths):
+    """--check FILE...: would the library still build with these records
+    added? Parses each file with the same grammar and rules as the built-in
+    sources, then builds the tables with the new records alongside the
+    existing ones (which is what catches an id or alias that is already
+    taken). Writes nothing. This is the gate for a contributed record - see
+    data/partdb/README.md."""
+    self_test()
+    records = []
+    for fname in SOURCE_FILES:
+        records.extend(process_record(r) for r in parse_file(DATA_DIR / fname))
+    existing = len(records)
+    for p in paths:
+        path = Path(p)
+        recs = [process_record(r) for r in parse_file(path)]
+        if not recs:
+            raise SrcError(f"{path.name}: no records")
+        for r in recs:
+            vec = r["vectors"]
+            print(f"  {path.name}: {r['id']} - {r['desc']} "
+                  f"({FOOT_NAMES[r['foot']]}{r['pin_count'] if r['foot'] != FOOT_AXIAL2 else ''}"
+                  f", fingerprint {'yes' if r['fingerprint'] else 'no'}"
+                  f", {len(vec['in_bits']) if vec else 0} vector steps)")
+        records.extend(recs)
+    build_tables(records)   # raises on a duplicate id / alias
+    print(f"OK: {len(records) - existing} new record(s) fit alongside the "
+          f"{existing} in the library")
+    if warnings:
+        print(f"{len(warnings)} warning(s) - see above")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--check":
+        if len(sys.argv) < 3:
+            raise SrcError("usage: generate_partdb.py --check FILE.yaml [...]")
+        check_files(sys.argv[2:])
+        return
     self_test()
     print("=" * 70)
     print("Generating PartDbData.h")

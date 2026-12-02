@@ -41,6 +41,7 @@
 #include <alloca.h>
 #include <stddef.h>
 #include <limits.h>
+#include <stdlib.h>  // malloc/free: MP_PLAT_ALLOC_HEAP / MP_PLAT_FREE_HEAP defaults (gc.c, micropython_embed.c)
 
 #ifndef SSIZE_MAX
 #define SSIZE_MAX 0x7fffffff
@@ -127,15 +128,47 @@ typedef uint32_t mp_hal_pin_obj_t;
 #define MICROPY_GC_SPLIT_HEAP (1)
 // Use 32-bit stack entries for larger heap addresses (PSRAM is at 0x11000000)
 #define MICROPY_GC_STACK_ENTRY_TYPE uint32_t
-// Larger GC stack to avoid slowdowns during full sweeps of PSRAM-backed heap
-#define MICROPY_ALLOC_GC_STACK_SIZE (1024)
+// GC mark stack. This is STATIC RAM, not GC heap: with the split heap each
+// entry is 8 bytes (gc_block_stack + gc_area_stack in mp_state_ctx), so the
+// 1024 this used to be cost 8 KB of SRAM on every board - RAM the no-PSRAM
+// board needs for the heap itself. Overflow is not an error: gc.c sets
+// gc_stack_overflow and rescans the heap for marked-but-unscanned blocks, so a
+// smaller stack only costs extra passes when a script holds a container wider
+// than the stack. On the 94 KB SRAM heap a rescan is ~6k block tests; on the
+// 8 MB PSRAM heap it is ~500k, which is why this is 256 and not the 64 default.
+#define MICROPY_ALLOC_GC_STACK_SIZE (256)
 
 // Raw memory diagnostics — backs micropython.mem_info() / mem_total().
 #define MICROPY_MEM_STATS           (1)
 // Pass sizes straight to free/realloc (matches our allocator).
 #define MICROPY_MALLOC_USES_ALLOCATED_SIZE (1)
 
-// [avail] MICROPY_GC_SPLIT_HEAP_AUTO         (0)  // default mpconfig.h: auto-grow split heap (esp32 uses 1)
+// Grow the GC heap on demand instead of owning the maximum from first use.
+// MicroPython starts on the area malloc'd in mpAllocHeap() (Python_Proper.cpp,
+// MICROPY_HEAP_SIZE). When an allocation still fails after a collection, gc.c
+// asks gc_get_max_new_split() (same file) how much the firmware can spare and
+// mallocs a new area - at least doubling the heap each time, or exactly what
+// the failed allocation needs if that is bigger. An area with nothing left
+// alive in it is free()d at the end of a collection, and all of them go back
+// on a soft reset (mp_embed_deinit). So a one-line gpio_get() from the terminal
+// costs the 32 KB first area, a big script can reach about 112 KB (measured
+// on a V5 without PSRAM, 2026-11-26), and the RAM is the firmware's again
+// afterwards. This is what the esp32 port does to share RAM with the IDF.
+// Limits worth knowing:
+//   - An object never moves, so one long-lived object in a grown area pins the
+//     whole area until soft reset. Globals a script leaves behind do exactly that.
+//   - A single object has to fit in one area: bytearray(60000) needs 60 KB of
+//     contiguous C heap at that moment, not 60 KB in total.
+//   - gc.mem_free() reports free blocks PLUS what the heap could still grow by.
+// With PSRAM installed, and on the RP2040 OG, gc_get_max_new_split() returns 0
+// and nothing grows: the heap is the fixed one it always was.
+#define MICROPY_GC_SPLIT_HEAP_AUTO (1)
+// Which areas the collector may free. The PSRAM region is an area too (added
+// by gc_add() in mp_embed_init), and stock gc.c would hand it to free() the
+// first time it was empty - see scripts/patch_micropython_sources.py, which
+// adds this test to gc_sweep_free_blocks(). SRAM areas are ours; anything in
+// the XIP/PSRAM window is not.
+#define MP_PLAT_HEAP_AREA_IS_AUTO(area) ((uintptr_t)(area) >= 0x20000000u)
 // [avail] MICROPY_TRACK_ALLOCATED_BYTES           // doc-only name; gc.mem_alloc() is always available here
 
 // =============================================================================
@@ -548,3 +581,17 @@ void jl_after_python_exec_hook(int parse_input_kind, unsigned int exec_flags, vo
 // With the hooks off, all of the above plumbing was silently dead code.
 #define MICROPY_BOARD_BEFORE_PYTHON_EXEC jl_before_python_exec_hook
 #define MICROPY_BOARD_AFTER_PYTHON_EXEC  jl_after_python_exec_hook
+
+// Runs right after pyexec prints an uncaught exception's traceback, while the
+// output is still the error text (a patch in scripts/patch_micropython_sources
+// .py adds the call; the AFTER_PYTHON_EXEC hook above runs after the raw
+// REPL's closing EOF, too late to print anything). Used to follow an uncaught
+// MemoryError with how full the heap is and what clears it.
+#ifdef __cplusplus
+extern "C" {
+#endif
+void jl_after_exception_print_hook(void *exception);
+#ifdef __cplusplus
+}
+#endif
+#define MICROPY_BOARD_AFTER_EXCEPTION_PRINT jl_after_exception_print_hook

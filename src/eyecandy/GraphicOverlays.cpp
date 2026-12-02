@@ -20,6 +20,7 @@
 #include "States.h"
 #include "Probing.h"
 #include "JsonState.h"   // escapeJson() for the overlay serialiser
+#include "HeapBudget.h"  // heapClaim() - overlay pixel buffers are on demand
 
 // Defined with the serializer below; the mutators above it consult it so
 // session-only overlays never dirty persistent state.
@@ -88,8 +89,8 @@ void GraphicOverlay::clear() {
     startCol = 0;
     width = 0;
     height = 0;
-    memset(colors, 0, sizeof(colors));
-    enabled = false;
+    enabled = false;  // before the wipe, so core 1 stops reading this slot first
+    if (colors) memset(colors, 0, MAX_OVERLAY_PIXELS * sizeof(uint32_t));
     requestLedShow( -2 );
 }
 
@@ -148,16 +149,29 @@ int GraphicOverlayState::addOverlay(const char* name, int startRow, int startCol
         return -1;  // No room
     }
     
+    // Prefer a free slot that already owns a pixel buffer; claim a new one
+    // only when every buffered slot is in use.
     int slot = -1;
     for (int i = 0; i < MAX_GRAPHIC_OVERLAYS; i++) {
         if (!overlays[i].enabled && overlays[i].name[0] == '\0') {
-            slot = i;
-            break;
+            if (overlays[i].colors) { slot = i; break; }
+            if (slot < 0) slot = i;
         }
     }
     
     if (slot < 0) {
         return -1;
+    }
+
+    if (!overlays[slot].colors) {
+        // One fixed size for every slot, whatever the overlay's dimensions:
+        // any slot fits any overlay, and the heap only ever sees one size.
+        uint32_t* buf = (uint32_t*)heapClaim(MAX_OVERLAY_PIXELS * sizeof(uint32_t));
+        if (!buf) {
+            return -1;  // heap at its floor - same answer as "no room"
+        }
+        memset(buf, 0, MAX_OVERLAY_PIXELS * sizeof(uint32_t));
+        overlays[slot].colors = buf;
     }
     
     // Initialize overlay
@@ -321,6 +335,10 @@ void __not_in_flash_func(renderGraphicOverlays)() {
     for (int o = 0; o < MAX_GRAPHIC_OVERLAYS; o++) {
         GraphicOverlay& overlay = graphicOverlayState.overlays[o];
         if (!overlay.enabled) continue;
+        // Read the pointer once. It is set before `enabled` and never changes
+        // after, so this is belt and braces against a torn first frame.
+        const uint32_t* pixels = overlay.colors;
+        if (!pixels) continue;
         
         int colorIdx = 0;
         for (int r = 0; r < overlay.height; r++) {
@@ -335,7 +353,7 @@ void __not_in_flash_func(renderGraphicOverlays)() {
                 while (col > 30) col -= 30;
                 while (col < 1) col += 30;
                 
-                uint32_t color = overlay.colors[colorIdx++];
+                uint32_t color = pixels[colorIdx++];
                 if (color == 0) continue;  // Transparent
                 
                 int ledIndex = coordToLedIndex(row, col);

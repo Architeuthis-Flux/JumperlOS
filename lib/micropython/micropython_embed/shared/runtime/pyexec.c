@@ -185,6 +185,11 @@ static int parse_compile_execute(const void *source, mp_parse_input_kind_t input
             #endif
         } else { // other exception
             mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
+            // JUMPERLESS PATCH: a line or two from the port, still inside the
+            // error text (before the raw REPL's closing EOF).
+            #ifdef MICROPY_BOARD_AFTER_EXCEPTION_PRINT
+            MICROPY_BOARD_AFTER_EXCEPTION_PRINT(nlr.ret_val);
+            #endif
             ret = PYEXEC_UNHANDLED_EXCEPTION;
             #if MICROPY_PYEXEC_ENABLE_EXIT_CODE_HANDLING
             if (mp_obj_is_subclass_fast(MP_OBJ_FROM_PTR(((mp_obj_base_t *)nlr.ret_val)->type), MP_OBJ_FROM_PTR(&mp_type_KeyboardInterrupt))) { // keyboard interrupt

@@ -92,4 +92,63 @@ int partsVectorIdentify(int baseRow, int width, int gndRow, int vddRow,
                         const char* fpMeasured = nullptr,
                         int* triedOut = nullptr);
 
+// ---------------------------------------------------------------------------
+// Headless twins - what the MicroPython parts API runs. No call below ever
+// waits on the wheel, the probe or the terminal: the launchers' own prompts
+// answer themselves (PartsApp.cpp, "Headless twins"). A press or a serial
+// byte still stops a long run. Reports are the text form in
+// partdb/PartDb.h ("key=value" fields, a blank line between records).
+// ---------------------------------------------------------------------------
+
+// Place a library record by id or alias - the same commit Parts > Place
+// Part ends in (power pins routed, labels, replace-on-identity, the part
+// warnings). rows: ONE row = where pin 1 sits (a DIP in either half - the
+// top half is the rotated chip - or a SIP strip running up from it); TWO
+// for an axial part's ends; or one row per listed pin of a SIP record, in
+// the record's pin order. nameOut gets the placed part's name (the library
+// name, or NAME_2 ... when that is taken). 0 ok, -1 not in the library,
+// -2 does not fit this board, -3 wrong row count / a row off the board,
+// -4 refused (the reason is on serial: PARTDB place refused reason="...").
+int partsPlaceFromDb(const char* idOrAlias, const int* rows, int nRows,
+                     char* nameOut, size_t nameCap);
+
+// Parts > Auto Scan with nobody at the board. place = say yes to every
+// "add" and "identify" (a found chip is powered and named when its vectors
+// pass); wire = say yes to wiring a found LED display to GPIOs. With
+// neither, nothing is placed and nothing is powered. Records: the summary
+// first (kind=scan: lines, seconds, hits, flags), one per finding
+// (kind=part|chip|i2c|display|module), kind=scan_end last (status, placed).
+// Returns the status: 0 ok, -1 stopped, -2 busy, -4 the board reads
+// powered, -6 no clean measurement lane. V5 only.
+int partsScanHeadless(bool place, bool wire, char* out, size_t cap);
+
+// Parts > Test Part on one placed part. assign = let a generic IC whose
+// vectors match take that record's name. One record: name, then kind=part
+// (a PartResult) | seated | chip | display | unsupported. -1 = no such
+// placed part. V5 only.
+int partsTestHeadless(const char* name, bool assign, char* out, size_t cap);
+
+// The whole identification of a bottom-anchored dipN: find the supply pins
+// (gndRow / vddRow are hints, -1 = no idea), the unpowered clamp
+// fingerprint, then every fitting library record's vectors. POWERS THE
+// CHIP. One kind=chip record. 0 ok, -1 bad span or stopped. V5 only.
+int partsIdentifyChipHeadless(int baseRow, int width, int gndRow, int vddRow,
+                              char* out, size_t cap);
+
+// Run caller-supplied vector steps on a dipN and record what every output
+// did - the truth-table capture a new library record is written from.
+// inPins/outPins are 1-based physical pins (pin 1 = baseRow, or the far
+// corner when rotated); bit i of inBits[s] is the level on inPins[i] at
+// step s. Out: bit o of gotOut[s] = outPins[o] read HIGH, bit o of
+// undefOut[s] = it sat between the thresholds (1.4-2.2 V). Same fixture and
+// safety as the library runner: supply through the shunt, 150 mA cutoff,
+// GND first, teardown on every exit. 0 ran, -1 refused or stopped (the
+// reason is on serial), -2 bad arguments. V5 only.
+#define PARTS_VEC_MAX_STEPS 64
+int partsRunVectorsRaw(int baseRow, int width, int gndRow, int vddRow,
+                       bool rotated, bool use5V, const uint8_t* inPins,
+                       int nIn, const uint8_t* outPins, int nOut,
+                       const uint16_t* inBits, int nSteps, uint16_t* gotOut,
+                       uint16_t* undefOut, float* iccOut);
+
 #endif // PARTS_APP_H

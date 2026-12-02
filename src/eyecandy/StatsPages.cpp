@@ -173,6 +173,11 @@ void drawGpio( char* line, size_t cap ) {
         } else {
             role = '?';
         }
+        // Below 10 Hz PWM is a timer flipping a plain SIO pin: still PWM.
+        if ( i < 8 && gpioSlowPWMEnabled[ i ] ) {
+            drives = true;
+            role = 'P';
+        }
         // 0 low, 1 high, 2 floating, 3 = an input on no net (nothing to read)
         int level;
         if ( fn == GPIO_FUNC_SIO && drives ) {

@@ -80,7 +80,7 @@ static void pythonScriptsAppLauncher( void );
 
 
 
-struct app apps[ NUM_APPS ] = {
+const struct app apps[ NUM_APPS ] = {
     { "Bounce Startup", 0, 1, bounceStartup },
     { "Calib  DACs", 1, 1, calibrateDacs },
     { "I2C    Scan", 2, 1, i2cScanWrapper },
@@ -199,7 +199,7 @@ void runApp( int index, char* name ) {
 
     // Ensure we have a display name
     if ( !name )
-        name = apps[ index ].name;
+        name = (char*)apps[ index ].name;  // apps[] is const (flash); name is only read below
 
     Serial.println( "Running app: " + normalizeSpaces( name ) );
     // Serial.println( "Index: " + String( index ) );

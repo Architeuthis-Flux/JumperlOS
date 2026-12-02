@@ -512,7 +512,7 @@ void ConfigState::setDefaults() {
     for (int i = 0; i < 10; i++) {
         gpioDirection[i] = 1;  // input
         gpioPulls[i] = 0;      // pull down
-        gpioPwmFrequency[i] = 1.0f;
+        gpioPwmFrequency[i] = 10.0f;
         gpioPwmDutyCycle[i] = 0.5f;
         gpioPwmEnabled[i] = false;
         // Pins 1-8 (indices 0-7) default to floating-read enabled; UART TX/RX (8-9) disabled
@@ -2298,7 +2298,9 @@ void JumperlessState::serializeConfig(String& output) const {
     // PWM frequency array
     output += "    pwmFrequency: [";
     for (int i = 0; i < 10; i++) {
-        output += String(config.gpioPwmFrequency[i], 2);
+        // Three decimals: the editor steps in thousandths below 1 Hz, and
+        // two turned a saved 0.123 Hz into 0.12 on the next load.
+        output += String(config.gpioPwmFrequency[i], 3);
         if (i < 9) output += ",";
     }
     output += "]\n";

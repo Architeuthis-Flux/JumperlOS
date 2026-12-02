@@ -149,6 +149,9 @@ public:
      */
     char* rawBuffer();
 
+    /** @brief True once the body exists. Never allocates (rawBuffer() does). */
+    bool allocated() const { return buffer != nullptr; }
+
     /**
      * @brief Ensure the backing buffer is allocated.
      *

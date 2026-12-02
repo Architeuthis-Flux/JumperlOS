@@ -282,6 +282,39 @@ static mp_obj_t mp_os_uname(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(mp_os_uname_obj, mp_os_uname);
 #endif
 
+// os.statvfs(path) - filesystem size and free space.
+// This module replaces the stock `os`, and it never had statvfs: the
+// filesystem object grew a statvfs method (modjumperless.c) but nothing
+// reached it, so os.statvfs('/') raised AttributeError and tools that show
+// "used / free" (JumperIDE) showed nothing. Same convention as that method: a
+// 1-byte block, so the usual recipes work unchanged -
+//   total = s[1] * s[2]      free = s[0] * s[3]
+extern int jl_fs_total_bytes(void);
+extern int jl_fs_used_bytes(void);
+
+static mp_obj_t mp_os_statvfs(mp_obj_t path_obj) {
+    (void)path_obj;  // one filesystem
+    int total = jl_fs_total_bytes();
+    int free_bytes = total - jl_fs_used_bytes();
+    if (free_bytes < 0) {
+        free_bytes = 0;
+    }
+    mp_obj_t items[10] = {
+        MP_OBJ_NEW_SMALL_INT(1),           // f_bsize
+        MP_OBJ_NEW_SMALL_INT(1),           // f_frsize
+        MP_OBJ_NEW_SMALL_INT(total),       // f_blocks
+        MP_OBJ_NEW_SMALL_INT(free_bytes),  // f_bfree
+        MP_OBJ_NEW_SMALL_INT(free_bytes),  // f_bavail
+        MP_OBJ_NEW_SMALL_INT(0),           // f_files
+        MP_OBJ_NEW_SMALL_INT(0),           // f_ffree
+        MP_OBJ_NEW_SMALL_INT(0),           // f_favail
+        MP_OBJ_NEW_SMALL_INT(0),           // f_flag
+        MP_OBJ_NEW_SMALL_INT(255),         // f_namemax
+    };
+    return mp_obj_new_tuple(10, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(mp_os_statvfs_obj, mp_os_statvfs);
+
 // Module globals table
 static const mp_rom_map_elem_t os_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_os) },
@@ -299,6 +332,7 @@ static const mp_rom_map_elem_t os_module_globals_table[] = {
     
     // File operations
     { MP_ROM_QSTR(MP_QSTR_stat), MP_ROM_PTR(&mp_os_stat_obj) },
+    { MP_ROM_QSTR(MP_QSTR_statvfs), MP_ROM_PTR(&mp_os_statvfs_obj) },
     { MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&mp_os_remove_obj) },
     { MP_ROM_QSTR(MP_QSTR_unlink), MP_ROM_PTR(&mp_os_remove_obj) },  // alias
     { MP_ROM_QSTR(MP_QSTR_rename), MP_ROM_PTR(&mp_os_rename_obj) },

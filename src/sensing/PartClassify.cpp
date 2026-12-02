@@ -9,6 +9,7 @@
 
 #include "PartClassify.h"
 #include "PartMeasure.h"
+#include "partdb/PartDb.h"   // partTextAppendf (the text form)
 
 #include <Arduino.h>
 
@@ -502,4 +503,33 @@ PartResult identifyThreeLead(int rowA, int rowB, int rowC) {
     r.degraded = true;
     partScanEnd(s);
     return r;
+}
+
+bool partResultFormat(const PartResult& r, char* out, size_t cap, size_t* len) {
+    bool ok = true;
+#define PR_F(...) ok = partTextAppendf(out, cap, len, __VA_ARGS__) && ok
+    PR_F("type=%s\nconfidence~=%.2f\nvalue~=%.6g\nvalue2~=%.6g\n",
+         partTypeName(r.type), (double)r.confidence, (double)r.value,
+         (double)r.value2);
+    PR_F("degraded#=%d\nstatus#=%d\nlifted#=%d\n", r.degraded ? 1 : 0,
+         (int)r.status, (int)r.lifted);
+    PR_F("rows#[]=");
+    for (int i = 0; i < r.nRows; i++) PR_F("%s%d", i ? "," : "", (int)r.rows[i]);
+    PR_F("\nroles[]=");
+    for (int i = 0; i < r.nRows; i++)
+        PR_F("%s%s", i ? "," : "", pinRoleName(r.roles[i]));
+    PR_F("\n");
+    if (r.type == PartType::LED) PR_F("color=%s\n", partLedColorGuess(r.value));
+    if (r.status == 0 && r.nRows == 3) {
+        PR_F("map~[]=");
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++)
+                PR_F("%s%.3f", (a || b) ? "," : "", (double)r.jmap[a][b]);
+        PR_F("\n");
+    } else if (r.status == 0) {
+        PR_F("screen~[]=%.3f,%.3f,%.3f,%.3f\n", (double)r.screen[0],
+             (double)r.screen[1], (double)r.screen[2], (double)r.screen[3]);
+    }
+#undef PR_F
+    return ok;
 }

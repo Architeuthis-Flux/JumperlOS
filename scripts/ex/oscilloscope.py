@@ -75,6 +75,7 @@ class OscopeState:
         # Connection state
         self.connected_node = 11     # Default connection (row 11)
         self.last_node = None        # Track connection changes
+        self.added = False           # True when this script made the ADC0 connection
         
         # Sample buffer
         self.samples = [0.0] * PLOT_WIDTH
@@ -95,7 +96,11 @@ state = OscopeState()
 def init_connections():
     """Initialize ADC connection to default node."""
     print(f"Connecting ADC0 to node {state.connected_node}")
-    connect(ADC0, state.connected_node)
+    # Remember whether the connection was there already, so exiting removes
+    # only what this script added.
+    state.added = not is_connected(ADC0, state.connected_node)
+    if state.added:
+        connect(ADC0, state.connected_node)
 
 def voltage_to_pixel(voltage):
     """Convert voltage to Y pixel coordinate (inverted for display).
@@ -431,14 +436,16 @@ def handle_probe_touch():
         pad_num = int(pad)
         if 1 <= pad_num <= 60:
             # Disconnect from old node and connect to new
-            if state.last_node is not None:
+            if state.last_node is not None and state.added:
                 disconnect(ADC0, state.last_node)
                 print(f"\nProbe touched: Row {pad_num} (disconnected from row {state.last_node})")
             else:
                 print(f"\nProbe touched: Row {pad_num}")
             
             state.connected_node = pad_num
-            connect(ADC0, state.connected_node)
+            state.added = not is_connected(ADC0, state.connected_node)
+            if state.added:
+                connect(ADC0, state.connected_node)
             state.last_node = state.connected_node
             
             print(f"ADC0 -> Row {state.connected_node} (measuring voltage)")
@@ -730,7 +737,10 @@ def main():
             time.sleep_us(10)
     
     finally:
-        # Cleanup 
+        # Cleanup: take ADC0 off the row again if this script put it there
+        if state.added and state.last_node is not None:
+            disconnect(ADC0, state.last_node)
+            state.added = False
         oled_clear()
         oled_print("Oscilloscope\nExited", 1)
         print("\n\nCleanup complete")

@@ -109,6 +109,112 @@ def patch_pyexec_readline_reset(micropython_embed_dir):
     return patched
 
 
+def patch_gc_auto_area_free(micropython_embed_dir):
+    """
+    Fix: MICROPY_GC_SPLIT_HEAP_AUTO frees heap areas it must not free.
+
+    With the auto split heap on, gc_sweep_free_blocks() releases every
+    non-first area it finds empty with MP_PLAT_FREE_HEAP() and unlinks it.
+    Stock MicroPython assumes two things that are not true here:
+
+    1. That every non-first area came from MP_PLAT_ALLOC_HEAP(). Ours don't:
+       mp_embed_init() adds the PSRAM region with gc_add(). On a board with
+       the PSRAM mod the first collection would free() a pointer into the
+       PSRAM window and drop the 8 MB heap from the area list.
+       MP_PLAT_HEAP_AREA_IS_AUTO(area) (mpconfigport.h) says which areas the
+       GC may give back.
+
+    2. That last_used_block == 0 means "empty". It also describes an area
+       whose only live object is a one-block object in block 0, and freeing
+       that area is a use-after-free. Block 0's own allocation-table entry
+       settles it.
+
+    Fix: both conditions added to the one `if`, plus a default for the macro.
+    """
+    gc_path = os.path.join(micropython_embed_dir, "py", "gc.c")
+
+    if not os.path.exists(gc_path):
+        print(f"  WARNING: {gc_path} not found, skipping patch")
+        return False
+
+    with open(gc_path, "r") as f:
+        content = f.read()
+
+    old_if = "        if (last_used_block == 0 && prev_area != NULL) {\n"
+    new_if = (
+        "        // JUMPERLESS PATCH: only areas the GC allocated itself, and only\n"
+        "        // when block 0 is free too (last_used_block == 0 is also what an\n"
+        "        // area with one live block-0 object looks like).\n"
+        "        if (last_used_block == 0 && prev_area != NULL\n"
+        "            && ATB_GET_KIND(area, 0) == AT_FREE\n"
+        "            && MP_PLAT_HEAP_AREA_IS_AUTO(area)) {\n"
+    )
+    old_decl = "// Free unmarked heads and their tails\nstatic void gc_sweep_free_blocks(void) {\n"
+    new_decl = (
+        "// JUMPERLESS PATCH: which non-first areas gc_sweep_free_blocks() may hand\n"
+        "// to MP_PLAT_FREE_HEAP(). Stock behaviour is \"all of them\".\n"
+        "#ifndef MP_PLAT_HEAP_AREA_IS_AUTO\n"
+        "#define MP_PLAT_HEAP_AREA_IS_AUTO(area) (1)\n"
+        "#endif\n"
+        "\n"
+    ) + old_decl
+
+    if "MP_PLAT_HEAP_AREA_IS_AUTO(area)) {" in content:
+        print("  gc.c: auto-area free guard already applied")
+        return True
+    if old_if not in content or old_decl not in content:
+        print("  WARNING: Could not apply gc.c auto-area patch (context not found)")
+        print("           Upstream gc.c may have changed - manual review needed")
+        return False
+
+    content = content.replace(old_decl, new_decl, 1).replace(old_if, new_if, 1)
+    with open(gc_path, "w") as f:
+        f.write(content)
+    print("  gc.c: auto-area free guard applied")
+    return True
+
+
+def patch_pyexec_after_exception_print(micropython_embed_dir):
+    """
+    Add: a port hook that runs right after an uncaught exception's traceback
+    is printed, while output still belongs to the error text.
+
+    MICROPY_BOARD_AFTER_PYTHON_EXEC runs too late for this: by then pyexec has
+    sent the raw REPL's closing EOF, and anything printed after it breaks the
+    framing every host tool waits for. Jumperless uses the hook to follow an
+    uncaught MemoryError with one line saying how full the heap is and what
+    clears it (jl_after_exception_print_hook, micropython_embed.c).
+    """
+    pyexec_path = os.path.join(micropython_embed_dir, "shared", "runtime", "pyexec.c")
+    if not os.path.exists(pyexec_path):
+        print(f"  WARNING: {pyexec_path} not found, skipping patch")
+        return False
+    with open(pyexec_path, "r") as f:
+        content = f.read()
+    if "MICROPY_BOARD_AFTER_EXCEPTION_PRINT" in content:
+        print("  pyexec.c: after-exception-print hook already applied")
+        return True
+    old = (
+        "        } else { // other exception\n"
+        "            mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));\n"
+    )
+    new = old + (
+        "            // JUMPERLESS PATCH: a line or two from the port, still inside the\n"
+        "            // error text (before the raw REPL's closing EOF).\n"
+        "            #ifdef MICROPY_BOARD_AFTER_EXCEPTION_PRINT\n"
+        "            MICROPY_BOARD_AFTER_EXCEPTION_PRINT(nlr.ret_val);\n"
+        "            #endif\n"
+    )
+    if old not in content:
+        print("  WARNING: Could not apply pyexec.c after-exception-print patch (context not found)")
+        print("           Upstream pyexec.c may have changed - manual review needed")
+        return False
+    with open(pyexec_path, "w") as f:
+        f.write(content.replace(old, new, 1))
+    print("  pyexec.c: after-exception-print hook applied")
+    return True
+
+
 def main():
     if len(sys.argv) < 2:
         # Default path relative to this script
@@ -128,6 +234,12 @@ def main():
 
     # Apply all patches
     if not patch_pyexec_readline_reset(micropython_embed_dir):
+        all_ok = False
+
+    if not patch_gc_auto_area_free(micropython_embed_dir):
+        all_ok = False
+
+    if not patch_pyexec_after_exception_print(micropython_embed_dir):
         all_ok = False
 
     # Add future patches here as new functions

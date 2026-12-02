@@ -565,7 +565,7 @@ rgbColor railColors[4] = { {0xFF, 0x32, 0x30},
                           {0xFF, 0x32, 0x30},
                           {0x00, 0xFF, 0x30} };
 
-struct headerStruct headerMap[30] = {
+const struct headerStruct headerMap[30] = {
 
 {NANO_D1, 400, "D1"}, {NANO_D0, 401, "D0"}, 
 {NANO_RESET_1, 402, "RST"}, {NANO_GND_1, 403, "GND"}, 
@@ -602,7 +602,7 @@ int getNanoHeaderPixel(int node) {
     return -1;  // Not found
 }
 
-int headerMapPrintOrder[30] = {
+const int headerMapPrintOrder[30] = {
   14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 
   15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
 };

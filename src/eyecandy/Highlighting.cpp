@@ -25,6 +25,8 @@
 #include "Undo.h"
 #include "Menus.h"
 #include "ReadingDisplay.h"
+#include "PwmFreqStep.h"     // pwmFreqFormat - the PWM card reads like the editor
+#include "RoutableGpio.h"    // gpioPWMEnabled / gpioSlowPWMEnabled (the PWM card)
 #include "StatsPages.h"      // the scroll's status stops between the last row and the first
 #include "PartLabels.h"      // partLabels - the part-highlight overlay channel
 #include "PartsApp.h"        // partsShowPartCard - the scroll's part card
@@ -263,6 +265,8 @@ struct LiveReadingGuards {
     float         prevAdcReading      = kNoReading;
     int           prevGpioInputState  = -1;
     int           prevGpioOutputState = -1;
+    float         prevPwmFreq         = kNoReading;   // the PWM card's own latch
+    float         prevPwmDuty         = kNoReading;
     float         prevDacVoltage      = kNoReading;
     float         prevRailVoltage     = kNoReading;
     int           lastMeasuredNet     = -1;
@@ -689,6 +693,22 @@ static int routableGpioOnNet( int net ) {
     }
     for ( int i = 0; i < 10; i++ ) {
         if ( gpioNet[ i ] == net ) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// gpioDef index of a pin running PWM on this net, or -1. By the PWM flags,
+// not the pin mux: below 10 Hz the pin is plain SIO flipped by a timer, and
+// read as "an output" its card repainted HIGH / LOW on every flip.
+static int pwmGpioOnNet( int net ) {
+    if ( net <= 0 ) {
+        return -1;
+    }
+    for ( int i = 0; i < 8; i++ ) {
+        if ( gpioNet[ i ] == net &&
+             ( gpioPWMEnabled[ i ] || gpioSlowPWMEnabled[ i ] ) ) {
             return i;
         }
     }
@@ -1831,11 +1851,15 @@ static void showNetReading( const char* name, const char* value,
 // netSemanticName can't name these nets - they are special-function, and its
 // authority gate is right for GND/rails - so the part scan runs here without
 // it: this is only ever called from inside a GPIO display branch.
-static void showGpioPinReading( int netNum, int gpioIdx, bool isOutput,
-                                const char* stateString ) {
+//
+// One card for a GPIO whatever it is doing - "in", "out" or "PWM" (Kevin,
+// 2026-11-23: "they should all act similarly no matter what they're doing"):
+// the same header, the same part-pin identity, the same "options?" tag while
+// a click would open the options. `value2` is the PWM card's second row.
+static void showGpioCard( int netNum, int gpioIdx, const char* mode,
+                          const char* stateString, const char* value2 = nullptr ) {
     char gpioLabel[ 16 ];
-    snprintf( gpioLabel, sizeof( gpioLabel ), "GPIO %d %s", gpioIdx + 1,
-              isOutput ? "out" : "in" );
+    snprintf( gpioLabel, sizeof( gpioLabel ), "GPIO %d %s", gpioIdx + 1, mode );
     char pinName[ 16 ] = "";
     // The FOCUSED pin first, matched by node: with two parts on one net -
     // exactly the 7447-driving-a-7seg board - the net walk below names
@@ -1875,14 +1899,51 @@ static void showGpioPinReading( int netNum, int gpioIdx, bool isOutput,
     // repaint on both transitions.
     const char* hint = gpioClickWindowOpen( ) ? "options?" : nullptr;
     if ( pinName[ 0 ] != '\0' ) {
-        showNetReadingRaw( pinName, gpioLabel, stateString, hint );
+        // The part pin has the header, so the GPIO's own name takes the
+        // first row. With two values (PWM) the first rides beside the name
+        // - "GPIO 2  35.0 Hz" - and the short one keeps the tag's row to
+        // itself: a long row runs under "options?".
+        char first[ 28 ];
+        if ( value2 != nullptr ) {
+            snprintf( first, sizeof( first ), "GPIO %d  %s", gpioIdx + 1, stateString );
+            showNetReadingRaw( pinName, first, value2, hint );
+        } else {
+            showNetReadingRaw( pinName, gpioLabel, stateString, hint );
+        }
     } else {
         char name[ 16 ];
         if ( netSemanticName( netNum, gpioIdx, name, sizeof( name ) ) )
-            showNetReadingRaw( name, stateString, nullptr, hint );   // the I2C "GPIO N SCL" form
+            showNetReadingRaw( name, stateString, value2, hint );   // the I2C "GPIO N SCL" form
         else
-            showNetReadingRaw( gpioLabel, stateString, nullptr, hint );
+            showNetReadingRaw( gpioLabel, stateString, value2, hint );
     }
+}
+
+static void showGpioPinReading( int netNum, int gpioIdx, bool isOutput,
+                                const char* stateString ) {
+    showGpioCard( netNum, gpioIdx, isOutput ? "out" : "in", stateString );
+}
+
+// A pin running PWM: "GPIO 1 PWM" over the frequency and the duty cycle, each
+// on its own row so both read at a glance (it was one line, "1000 Hz  50%",
+// in whatever small cut still fitted). The frequency is the editor's own
+// readout with its unit spelled out: "440 Hz", "1.000 kHz", "75.00 MHz" -
+// the frequency really on the pin (gpioPwmRealFrequency), not the request.
+static void showGpioPwmReading( int netNum, int gpioIdx ) {
+    char freq[ 16 ];
+    pwmFreqFormat( gpioPwmRealFrequency( gpioIdx ), freq, sizeof( freq ) - 4 );
+    size_t n = strlen( freq );
+    char prefix = ( n > 0 && ( freq[ n - 1 ] == 'k' || freq[ n - 1 ] == 'M' ) )
+                      ? freq[ n - 1 ]
+                      : '\0';
+    if ( prefix != '\0' ) {
+        n--;
+    }
+    snprintf( freq + n, sizeof( freq ) - n, prefix ? " %cHz" : " Hz", prefix );
+    char duty[ 8 ];
+    snprintf( duty, sizeof( duty ), "%d%%",
+              (int)( gpioPWMDutyCycle[ gpioIdx ] * 100.0f + 0.5f ) );
+    showGpioCard( netNum, gpioIdx, "PWM", freq, duty );
 }
 
 // The rail/DAC-on-a-part-pin display (Kevin, 12:53: "when we highlight the
@@ -2080,6 +2141,17 @@ int Highlighting::highlightNets( int probeReading, int encoderNetHighlighted, in
                 }
             }
 
+            // A pin running PWM is a PWM pin whichever way it is driven: the
+            // slow (timer) kind leaves the mux on SIO and used to fall
+            // through to the plain output card.
+            {
+                int pwmIdx = pwmGpioOnNet( netHighlighted );
+                if ( pwmIdx >= 0 && !i2cOnNet ) {
+                    pwmOnNet = true;
+                    functionOnNetIndex = pwmIdx;
+                }
+            }
+
             int adc = anyAdcConnected( netHighlighted );
             int gpioInputNumber = anyGpioInputConnected( netHighlighted );
             int gpioOutputNumber = anyGpioOutputConnected( netHighlighted );
@@ -2263,12 +2335,16 @@ int Highlighting::highlightNets( int probeReading, int encoderNetHighlighted, in
             } else if ( pwmOnNet ) {
 
                 if ( lastPrintedNet != netHighlighted || printedRowChanged ) {
+                    // The logo's GPIO pads light for a PWM pin as they do
+                    // for an input or an output (a pin below 10 Hz used to
+                    // get this from the output branch).
+                    GPIOcolorOverride0 = -2;
+                    GPIOcolorOverride1 = -2;
+                    logoOverrideMap[ 4 ].colorOverride = logoOverrideMap[ 4 ].defaultOverride;
+                    logoOverrideMap[ 5 ].colorOverride = logoOverrideMap[ 5 ].defaultOverride;
+                    logoOverriden = true;
                     if ( print == 1 ) {
-                        float freq = gpioPWMFrequency[ functionOnNetIndex ];
-                        float duty = gpioPWMDutyCycle[ functionOnNetIndex ] * 100.0f;
-                        char value[ 24 ];
-                        snprintf( value, sizeof( value ), "%0.0f Hz  %0.0f%%", freq, duty );
-                        showNetReading( "PWM", value );
+                        showGpioPwmReading( netHighlighted, functionOnNetIndex );
                     }
                     lastPrintedNet = netHighlighted;
                 }
@@ -2457,6 +2533,7 @@ int Highlighting::checkForReadingChanges( void ) {
         s_prevGpioWindowOpen = gpioWindowOpenNow;
         prevGpioInputState = -1;
         prevGpioOutputState = -1;
+        g_readingGuards.prevPwmFreq = kNoReading;
     }
 
     // The adjust window's hint, the same way: "adjust?" leaves the rail /
@@ -2517,6 +2594,7 @@ int Highlighting::checkForReadingChanges( void ) {
         prevAdcReading = kNoReading;
         prevGpioInputState = -1;
         prevGpioOutputState = -1;
+        g_readingGuards.prevPwmFreq = kNoReading;
         prevDacVoltage = kNoReading;
         prevRailVoltage = kNoReading;
         prevShownCurrent = kNoReading;
@@ -2555,8 +2633,26 @@ int Highlighting::checkForReadingChanges( void ) {
         showReadingRow = showReadingNet;
     }
 
+    // A pin running PWM owns its card - frequency and duty - whether the
+    // hardware slice or the slow timer drives it. Not the in / out card
+    // (below 10 Hz that repainted HIGH / LOW on every flip), and not the
+    // plain net view, which used to replace the PWM card at the first scan
+    // reading that moved.
+    int pwmIdx = pwmGpioOnNet( showReadingNet );
+    if ( pwmIdx >= 0 ) {
+        float f = gpioPWMFrequency[ pwmIdx ];
+        float d = gpioPWMDutyCycle[ pwmIdx ];
+        if ( f != g_readingGuards.prevPwmFreq || d != g_readingGuards.prevPwmDuty ) {
+            g_readingGuards.prevPwmFreq = f;
+            g_readingGuards.prevPwmDuty = d;
+            showGpioPwmReading( showReadingNet, pwmIdx );
+            displayUpdated = true;
+        }
+        showReadingRow = showReadingNet;
+    }
+
     // Check for GPIO input
-    int gpioInputNumber = anyGpioInputConnected( showReadingNet );
+    int gpioInputNumber = ( pwmIdx >= 0 ) ? -1 : anyGpioInputConnected( showReadingNet );
     if ( gpioInputNumber != -1 ) {
         int currentGpioInputState = gpioReading[ gpioInputNumber ];
 
@@ -2577,7 +2673,7 @@ int Highlighting::checkForReadingChanges( void ) {
     }
 
     // Check for GPIO output
-    int gpioOutputNumber = anyGpioOutputConnected( showReadingNet );
+    int gpioOutputNumber = ( pwmIdx >= 0 ) ? -1 : anyGpioOutputConnected( showReadingNet );
     if ( gpioOutputNumber != -1 ) {
         int currentGpioOutputState = gpio_get_out_level( gpioDef[ gpioOutputNumber ][ 0 ] );
 
@@ -2737,6 +2833,7 @@ int Highlighting::checkForReadingChanges( void ) {
         ( adcChannel != -1 ) ||
         ( gpioInputNumber != -1 ) ||
         ( gpioOutputNumber != -1 ) ||
+        ( pwmIdx >= 0 ) ||
         uartTxOnNet || uartRxOnNet ||
         ( showReadingNet >= 2 && showReadingNet <= 5 ); // rails + DACs
     if ( !displayUpdated && !hasOwnDisplay &&
@@ -2961,9 +3058,73 @@ bool Highlighting::wantsToHandleButtonPress(void) {
     return false;
 }
 
+// The GPIO click window is open right now - the time the pin's card carries
+// its "options?" tag. The probe's Remove button asks this
+// (Probing::handleProbeButtonActions): a press inside the window opens the
+// options, the wheel click's twin for the hand already holding the probe
+// (Kevin, 2026-11-22). The window alone, not the wheel's press latch - a
+// probe press is an edge, there is no press-in-flight to honour.
+bool Highlighting::gpioOptionsOffered( void ) {
+    return gpioClickWindowOpen( );
+}
+
+// What a press inside the GPIO click window does, whichever button made it:
+// the highlighted pin's options carousel, or - for a pin something else
+// owns - a toast naming the owner. The caller has decided the press belongs
+// to the window and has consumed it.
+void Highlighting::openGpioOptions( void ) {
+    int gpioIdx = routableGpioOnNet( brightenedNet );
+    if ( gpioIdx < 0 ) {
+        return;
+    }
+    const char* owner = nullptr;
+    if ( !routableGpioAvailable( gpioIdx, &owner ) &&
+         strcmp( owner, "PWM" ) != 0 ) {
+        // An owned pin explains itself instead of opening a dead editor
+        // (PWM excepted - the carousel manages PWM itself).
+        char pinName[ 8 ];
+        if ( gpioIdx == 8 ) {
+            snprintf( pinName, sizeof( pinName ), "Tx" );
+        } else if ( gpioIdx == 9 ) {
+            snprintf( pinName, sizeof( pinName ), "Rx" );
+        } else {
+            snprintf( pinName, sizeof( pinName ), "GPIO %d", gpioIdx + 1 );
+        }
+        char toast[ 24 ];
+        snprintf( toast, sizeof( toast ), "%s\n%s", pinName, owner );
+        oled.clearPrintShow( toast, 2, 1200 );
+        Serial.print( "\r\n" );
+        Serial.print( pinName );
+        Serial.print( " is held by " );
+        Serial.println( owner );
+        return;
+    }
+    // Latch the highlight identity BEFORE the modal - the highlight
+    // timeout can fire inside its serviceInner() loop and zero
+    // brightenedNet/Node; re-highlight on exit (the adjustDACVoltage
+    // idiom).
+    int heldNet = brightenedNet;
+    int heldNode = brightenedNode;
+    gpioOptionsCarousel( gpioIdx );
+    clearHighlighting( );
+    brightenedNet = heldNet;
+    brightenedNode = heldNode;
+    highlightNets( 0, heldNet, 1 );
+    requestLedShow( 1 );
+    // Re-arm ONE fresh window on the restored net: without this the
+    // restore left NO quick way back in (set Direction, exit, want
+    // Pulls too = scroll off and back, or dig through the menu).
+    // The seen-net sentinel makes the next service pass treat the
+    // restore as an entry - a quick second click re-enters, turns
+    // still just scroll, and a click after the window falls through
+    // to the menu as designed. Shows its "options?" hint like any
+    // other window.
+    s_gpioSeenNet = -12345;
+}
+
 /**
  * @brief Handle encoder button press when a persistent node is highlighted
- * 
+ *
  * Launches appropriate adjustment UI for:
  * - Rails -> voltage adjustment
  * - DACs -> voltage adjustment
@@ -2978,50 +3139,7 @@ int Highlighting::handleEncoderButtonPress(void) {
     // gates below for the same reasons as wantsToHandleButtonPress.
     if ( gpioClickAccepted( ) ) {
         s_gpioClickLatched = false; // this press is consumed either way
-        int gpioIdx = routableGpioOnNet( brightenedNet );
-        const char* owner = nullptr;
-        if ( !routableGpioAvailable( gpioIdx, &owner ) &&
-             strcmp( owner, "PWM" ) != 0 ) {
-            // An owned pin explains itself instead of opening a dead editor
-            // (PWM excepted - the carousel manages PWM itself).
-            char pinName[ 8 ];
-            if ( gpioIdx == 8 ) {
-                snprintf( pinName, sizeof( pinName ), "Tx" );
-            } else if ( gpioIdx == 9 ) {
-                snprintf( pinName, sizeof( pinName ), "Rx" );
-            } else {
-                snprintf( pinName, sizeof( pinName ), "GPIO %d", gpioIdx + 1 );
-            }
-            char toast[ 24 ];
-            snprintf( toast, sizeof( toast ), "%s\n%s", pinName, owner );
-            oled.clearPrintShow( toast, 2, 1200 );
-            Serial.print( "\r\n" );
-            Serial.print( pinName );
-            Serial.print( " is held by " );
-            Serial.println( owner );
-        } else {
-            // Latch the highlight identity BEFORE the modal - the highlight
-            // timeout can fire inside its serviceInner() loop and zero
-            // brightenedNet/Node; re-highlight on exit (the adjustDACVoltage
-            // idiom).
-            int heldNet = brightenedNet;
-            int heldNode = brightenedNode;
-            gpioOptionsCarousel( gpioIdx );
-            clearHighlighting( );
-            brightenedNet = heldNet;
-            brightenedNode = heldNode;
-            highlightNets( 0, heldNet, 1 );
-            requestLedShow( 1 );
-            // Re-arm ONE fresh window on the restored net: without this the
-            // restore left NO quick way back in (set Direction, exit, want
-            // Pulls too = scroll off and back, or dig through the menu).
-            // The seen-net sentinel makes the next service pass treat the
-            // restore as an entry - a quick second click re-enters, turns
-            // still just scroll, and a click after the window falls through
-            // to the menu as designed. Shows its "options?" hint like any
-            // other window.
-            s_gpioSeenNet = -12345;
-        }
+        openGpioOptions( );
         return 1; // consumed either way - the menu must not open on this press
     }
 

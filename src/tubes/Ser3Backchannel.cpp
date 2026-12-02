@@ -211,6 +211,34 @@ static void usbSer3_sendADC(Stream* out) {
 #endif
 }
 
+// One scratch for the three bulk dumps (:padraw, :leds, :xbar). Each used to
+// keep its own function-static line buffer - 3.7 KB of .bss on the V5 for
+// three verbs that can never run at the same time (one backchannel service,
+// one verb per pass, and each builds its whole line and writes it before
+// returning). Sized for the largest; each verb takes it as an array of its
+// own length so every sizeof() below still means what it did.
+#if defined(OG_JUMPERLESS)
+constexpr int kSer3LedDumpPixels = OG_LED_COUNT;
+#else
+constexpr int kSer3LedDumpPixels = LED_COUNT;
+#endif
+constexpr int    kSer3PadRawSamples = 448;
+constexpr size_t kSer3PadRawDump = kSer3PadRawSamples * 3 + 80;
+constexpr size_t kSer3LedsDump   = 16 + kSer3LedDumpPixels * 6 + 8;
+constexpr size_t kSer3XbarDump   = 16 + 12 * 8 * 4 + 8;
+#if ADC_RING_BUILD
+constexpr size_t kSer3DumpScratch =
+    kSer3PadRawDump > kSer3LedsDump ? kSer3PadRawDump : kSer3LedsDump;
+#else
+constexpr size_t kSer3DumpScratch = kSer3LedsDump;  // no :padraw without the ring
+#endif
+static_assert(kSer3XbarDump <= kSer3DumpScratch, "xbar dump must fit the shared scratch");
+static char s_ser3DumpScratch[kSer3DumpScratch];
+template <size_t N> static inline char (&ser3DumpScratch())[N] {
+    static_assert(N <= kSer3DumpScratch, "dump larger than the shared scratch");
+    return *reinterpret_cast<char (*)[N]>(s_ser3DumpScratch);
+}
+
 // :padraw - the pad-sense channel's newest ring history, raw, for signature
 // work on what touches the pad ladder (probe tip vs a finger). 448 sweeps
 // (~9.3 ms at 48 kHz) of ADC5 as 3-hex-digit samples, oldest first, tagged
@@ -222,8 +250,8 @@ static void usbSer3_sendPadRaw(Stream* out) {
     out->print("{\"error\":\"adc_ring_inactive\"}\r\n");
 #else
     if (!adcRingActive()) { out->print("{\"error\":\"adc_ring_inactive\"}\r\n"); return; }
-    static const int n = 448;
-    static char buf[n * 3 + 80];
+    static const int n = kSer3PadRawSamples;
+    char (&buf)[kSer3PadRawDump] = ser3DumpScratch<kSer3PadRawDump>();
     uint32_t end = adcRingSweeps();
     const volatile uint16_t* ring = adcRingData();
     int len = snprintf(buf, sizeof(buf), "padraw{end:%lu,n:%d,pos:%d,tip:%d,v:",
@@ -353,14 +381,9 @@ static void usbSer3_sendLeds(Stream* out) {
     while (bbleds.isDMABusy() && (micros() - t0) < 2000) { }
 
     // V5: the 300 breadboard pixels (unchanged output). OG: its whole
-    // 111-pixel chain - there is nothing past it, and the V5-sized line was
-    // 1.1 KB of static RAM the RP2040 can't spare.
-#if defined(OG_JUMPERLESS)
-    constexpr int kDumpPixels = OG_LED_COUNT;
-#else
-    constexpr int kDumpPixels = LED_COUNT;
-#endif
-    static char b[16 + kDumpPixels * 6 + 8];
+    // 111-pixel chain - there is nothing past it (kSer3LedDumpPixels above).
+    constexpr int kDumpPixels = kSer3LedDumpPixels;
+    char (&b)[kSer3LedsDump] = ser3DumpScratch<kSer3LedsDump>();
     int len = snprintf(b, sizeof(b), "leds{%d:", kDumpPixels);
     for (int i = 0; i < kDumpPixels; i++) {
         uint32_t c = leds.getPixelColor(i) & 0xFFFFFFu;
@@ -378,7 +401,7 @@ static void usbSer3_sendLeds(Stream* out) {
 static void usbSer3_sendCrossbar(Stream* out) {
     chipXYBitfield snap[12];
     memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
-    static char b[16 + 12 * 8 * 4 + 8];
+    char (&b)[kSer3XbarDump] = ser3DumpScratch<kSer3XbarDump>();
     int len = snprintf(b, sizeof(b), "xbar{12x8:");
     for (int chip = 0; chip < 12; chip++) {
         for (int y = 0; y < 8; y++) {

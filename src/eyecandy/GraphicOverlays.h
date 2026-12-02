@@ -32,10 +32,14 @@
 // Maximum overlays and size constraints.
 // Graphic overlays are a breadboard-LED-matrix feature (10 rows x 30 cols of
 // addressable color). The OG Jumperless has a single LED per row, so overlays
-// can't render there; we shrink the storage to one slot to reclaim ~8.7 KB of
-// the RP2040's scarce SRAM (graphicOverlayState was ~10 KB) and no-op the
-// renderer (see renderGraphicOverlays). The struct/API stay intact so the ~12
-// files that reference the overlay system still compile unchanged.
+// can't render there; it keeps one slot and no-ops the renderer (see
+// renderGraphicOverlays). The struct/API stay intact so the ~12 files that
+// reference the overlay system still compile unchanged.
+//
+// Pixel storage is NOT part of this table any more. Eight slots of 300 pixels
+// were 9.6 KB of static RAM on every V5, used or not; a slot's 1.2 KB buffer
+// is now claimed from the heap the first time that slot is used (see
+// GraphicOverlay::colors and HeapBudget.h).
 #if defined(OG_JUMPERLESS)
 #define MAX_GRAPHIC_OVERLAYS 1
 #else
@@ -59,7 +63,15 @@ struct GraphicOverlay {
     int startCol;            // Starting column (1-30)
     int width;               // Width in columns
     int height;              // Height in rows
-    uint32_t colors[MAX_OVERLAY_PIXELS];  // RGB colors, 0 = transparent
+    // RGB colors, 0 = transparent. MAX_OVERLAY_PIXELS entries, or nullptr
+    // until this slot is first used. `enabled` implies non-null: the buffer is
+    // in place before `enabled` is set, and is never freed or moved afterwards
+    // (renderGraphicOverlays reads it lock-free from core 1). A slot that has
+    // been cleared keeps its buffer and is the first one reused.
+    // ponytail: grow-only, so a board that once showed 8 overlays holds 9.6 KB
+    // until reboot. If that ever matters, free cleared slots at a state load
+    // under the core-1 frame hold.
+    uint32_t* colors;
     bool enabled;
     
     void clear();

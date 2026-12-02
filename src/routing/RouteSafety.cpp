@@ -325,12 +325,16 @@ static bool componentHasShort(WireUF& uf, int* outNetA = nullptr,
     memset(rootNet, 0xFF, sizeof(rootNetBuf[0]));
     memset(rootStray, 0xFF, sizeof(rootStrayBuf[0]));
 #ifndef OG_JUMPERLESS
-    // Per-root node lists for the doNotIntersect pair check. ~6 KB of scratch:
+    // Per-root node lists for the doNotIntersect pair check. ~5 KB of scratch:
     // left out on the OG, where the driven-source and two-net checks above
     // already refuse every pair its doNotIntersect lists name.
-    static int16_t rootNodesBuf[2][kMaxWires][8];
+    // One byte per node id. Every node that can be in a net indexes
+    // nodeToNetIndex[256] (netOfNode above), so ids are 1..255; as int16_t
+    // this was 4.6 KB more, all of it high bytes that were always zero.
+    static_assert(sizeof(nodeToNetIndex) == 256, "node ids must fit in uint8_t");
+    static uint8_t rootNodesBuf[2][kMaxWires][8];
     static uint8_t rootNodeCountBuf[2][kMaxWires];
-    int16_t (*rootNodes)[8] = rootNodesBuf[core];
+    uint8_t (*rootNodes)[8] = rootNodesBuf[core];
     uint8_t* rootNodeCount = rootNodeCountBuf[core];
     memset(rootNodeCount, 0, sizeof(rootNodeCountBuf[0]));
 #endif
@@ -385,7 +389,7 @@ static bool componentHasShort(WireUF& uf, int* outNetA = nullptr,
 
 #ifndef OG_JUMPERLESS
         if (rootNodeCount[r] < 8) {
-            rootNodes[r][rootNodeCount[r]++] = (int16_t)node;
+            rootNodes[r][rootNodeCount[r]++] = (uint8_t)node;
         }
 #endif
     }

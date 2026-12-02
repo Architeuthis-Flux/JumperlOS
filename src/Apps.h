@@ -14,7 +14,7 @@ struct app {
   void (*action)(void);
 };
 
-extern struct app apps[NUM_APPS];
+extern const struct app apps[NUM_APPS];
 
 // NOTE: keep signature as-is for drop-in compatibility
 void runApp (int index = -1, char* name = nullptr);

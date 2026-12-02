@@ -7,7 +7,9 @@
 
 #include <Arduino.h>
 #include "JumperlessDefines.h" // RP_GPIO_x / RP_UART_x for gpioDef
+#include "hardware/clocks.h" // clk_sys for the PWM slice maths
 #include "hardware/gpio.h"
+#include "hardware/pio.h"   // the second fast PWM generator (gpioPwmPio*)
 #include "hardware/pwm.h"
 #include "hardware/sync.h" // __dmb() in readGPIO
 #include "pico/time.h"     // repeating timers for slow PWM
@@ -23,7 +25,9 @@
 #include "Menus.h"        // Menus::getInstance().inClickMenu (BCD modals)
 #include "NetsToChipConnections.h" // numberOfNets (anyGpio* predicates)
 #include "Peripherals.h" // showADCreadings, getDacVoltage, initI2C
+#include "PioRegistry.h"  // pioRegistryLog (gpioPwmPio*)
 #include "Probing.h"       // measuredState enum, ProbeButton, probeGpioPowerClaimIdx
+#include "PwmFreqStep.h"   // the PWM frequency editor's step law + readout
 #include "ReadingDisplay.h" // OLED/serial mirror of the BCD modals
 #include "RotaryEncoder.h" // encoder globals + EncoderAccelerator (BCD modals)
 #include "States.h"        // globalState
@@ -106,6 +110,303 @@ repeating_timer_t gpioSlowPWMTimers[ 10 ];
 volatile uint32_t gpioSlowPWMCounter[ 10 ] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 volatile uint32_t gpioSlowPWMPeriod[ 10 ] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 volatile uint32_t gpioSlowPWMDutyTicks[ 10 ] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+// One bit per pin: it has a frequency of its own. setupPWM / setupSlowPWM
+// raise it, so a script and a slot that loads the pin running both count;
+// the board's PWM editor then keeps it exact - turning PWM on, a duty change
+// and a cancelled Freq adjust put it back as it was, and only a confirmed
+// Freq raises it. While it is set, gpioPWMFrequency[] is that pin's own
+// frequency; while it is clear the array holds a start value nobody chose
+// (and a slot's stored number cannot say either way - old slots hold 1.00
+// for every pin, newer ones 10.00).
+// ponytail: RAM only. A reboot forgets it for every pin that is not running;
+// a per-pin "set" flag in the slot is the upgrade if that matters.
+static uint16_t s_gpioPwmFreqSet = 0;
+
+// ============================================================================
+// The second fast generator: a PIO state machine (Kevin, 2026-11-23).
+//
+// GPIO 1/2, 3/4, 5/6 and 7/8 each share one PWM slice, and a slice has one
+// frequency. "Adjusting one gpio's frequency shouldn't affect another pin",
+// so a pin that wants 10 Hz or more while its pair partner is running the
+// slice at a DIFFERENT frequency gets a state machine of its own instead of
+// retuning the partner. The rules, in Kevin's words: "only claim PIO if we
+// need it and unclaim when we don't, and if we're out, throw an error for the
+// user letting them know".
+//
+//   need     partner on the slice, and this request is not the slice's own
+//            setting (pwmFreqSameSlice). Anything else runs on the slice or,
+//            below 10 Hz, the timer - and never touches PIO.
+//   claim    one state machine per such pin, and the 4-word program once per
+//            block (loaded for the block's first pin, removed with its last).
+//            PIO2 first, PIO0 as the fallback - that spends a StateMachine
+//            LEDs.cpp leaves for scripts. NEVER PIO1: its 32/32 fit is
+//            swapped at runtime by the probe LED, and a program landing in
+//            that window would lock the probe's own out.
+//   unclaim  the moment the pin stops, drops below 10 Hz, or lands on the
+//            slice's own setting - and when the partner leaves the slice, the
+//            survivor is moved back onto it (gpioPwmLeaveFast), which costs
+//            it one disturbed cycle.
+//   tell     the first time a pin moves onto a state machine, one line on
+//            the terminal about the shared slice (gpioPwmPrintPioNote). It
+//            explains; it does not ask.
+//   out      setupPWM returns -5 with nothing changed and prints why.
+//
+// Nothing here can panic or block: the claim is the non-required one, the
+// program is only added where pio_can_add_program says it fits, pio_sm_init
+// is checked, and the FIFO writes are the non-blocking kind into a FIFO the
+// init just emptied.
+//
+// gpioPWMEnabled[] stays "a fast PWM is running on this pin" for both
+// generators, so every reader outside this file is unchanged; which one is
+// s_gpioPwmPioSm[].
+// ============================================================================
+extern volatile bool core2initFinished; // main.cpp: core 1 has made its fixed PIO claims
+
+static PIO s_gpioPwmPio[ 8 ] = { };
+static int8_t s_gpioPwmPioSm[ 8 ] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static uint8_t s_gpioPwmPioUsers[ NUM_PIOS ] = { };  // our state machines on each block
+static uint8_t s_gpioPwmPioOffset[ NUM_PIOS ] = { }; // the program's place while users > 0
+
+// The program (PwmFreqStep.h has the listing and the cycle count the model is
+// derived from). Built with the SDK's own encoders on first use.
+static uint16_t s_gpioPwmPioInsns[ 4 ];
+static const struct pio_program s_gpioPwmPioProgram = {
+    .instructions = s_gpioPwmPioInsns,
+    .length = 4,
+    .origin = -1,
+};
+
+static inline bool gpioPwmOnPio( int idx ) {
+    return idx >= 0 && idx <= 7 && s_gpioPwmPioSm[ idx ] >= 0;
+}
+
+// On its pair's slice. (machine.PWM marks a pin through DisplayBus without
+// this engine: gpioPWMFrequency[] is then not what the slice runs, the
+// same-setting test fails, and the partner goes to a state machine - which
+// leaves machine.PWM's slice alone, where the old code retuned it.)
+static inline bool gpioPwmOnSlice( int idx ) {
+    return idx >= 0 && idx <= 7 && gpioPWMEnabled[ idx ] && s_gpioPwmPioSm[ idx ] < 0;
+}
+
+// Find a state machine this pin could run on, and with `claim` take it.
+// Without `claim` nothing changes - the editor asks before it offers the wheel
+// a range.
+static bool gpioPwmPioFind( int idx, bool claim ) {
+    if ( idx < 0 || idx > 7 || !core2initFinished ) {
+        return false; // core 1's fixed claims (strobe SM3, the strips) come first
+    }
+#if NUM_PIOS > 2
+    PIO blocks[] = { pio2, pio0 };
+#else
+    PIO blocks[] = { pio0 };
+#endif
+    uint pin = (uint)gpioDef[ idx ][ 0 ];
+    for ( PIO pio : blocks ) {
+        uint base = pio_get_gpio_base( pio ); // RP2350B: the block's window must reach the pin
+        if ( pin < base || pin >= base + 32u ) {
+            continue;
+        }
+        uint b = pio_get_index( pio );
+        if ( s_gpioPwmPioUsers[ b ] == 0 &&
+             !pio_can_add_program( pio, &s_gpioPwmPioProgram ) ) {
+            continue;
+        }
+        if ( !claim ) {
+            for ( uint sm = 0; sm < NUM_PIO_STATE_MACHINES; sm++ ) {
+                if ( !pio_sm_is_claimed( pio, sm ) ) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        int sm = pio_claim_unused_sm( pio, false );
+        if ( sm < 0 ) {
+            continue;
+        }
+        if ( s_gpioPwmPioUsers[ b ] == 0 ) {
+            s_gpioPwmPioInsns[ 0 ] = (uint16_t)( pio_encode_mov( pio_x, pio_isr ) |
+                                                 pio_encode_sideset_opt( 1, 1 ) );
+            s_gpioPwmPioInsns[ 1 ] = (uint16_t)pio_encode_jmp_x_dec( 1 );
+            s_gpioPwmPioInsns[ 2 ] = (uint16_t)( pio_encode_mov( pio_x, pio_osr ) |
+                                                 pio_encode_sideset_opt( 1, 0 ) );
+            s_gpioPwmPioInsns[ 3 ] = (uint16_t)pio_encode_jmp_x_dec( 3 );
+            int offset = pio_add_program( pio, &s_gpioPwmPioProgram );
+            if ( offset < 0 ) {
+                pio_sm_unclaim( pio, (uint)sm );
+                continue;
+            }
+            s_gpioPwmPioOffset[ b ] = (uint8_t)offset;
+            pioRegistryLog( pio, -1, (uint)offset, s_gpioPwmPioProgram.length, "gpio-pwm" );
+        }
+        s_gpioPwmPioUsers[ b ]++;
+        s_gpioPwmPio[ idx ] = pio;
+        s_gpioPwmPioSm[ idx ] = (int8_t)sm;
+        return true;
+    }
+    return false;
+}
+
+// Give the pin's state machine back, and the program with the block's last
+// one. The pad is the caller's to re-mux.
+static void gpioPwmPioRelease( int idx ) {
+    if ( !gpioPwmOnPio( idx ) ) {
+        return;
+    }
+    PIO pio = s_gpioPwmPio[ idx ];
+    uint sm = (uint)s_gpioPwmPioSm[ idx ];
+    uint b = pio_get_index( pio );
+    pio_sm_set_enabled( pio, sm, false );
+    pio_sm_unclaim( pio, sm );
+    s_gpioPwmPio[ idx ] = nullptr;
+    s_gpioPwmPioSm[ idx ] = -1;
+    if ( s_gpioPwmPioUsers[ b ] > 0 && --s_gpioPwmPioUsers[ b ] == 0 ) {
+        pio_remove_program( pio, &s_gpioPwmPioProgram, s_gpioPwmPioOffset[ b ] );
+        pioRegistryUnlog( pio, s_gpioPwmPioOffset[ b ], "gpio-pwm" );
+    }
+}
+
+// (Re)start the pin's state machine at this frequency and duty. The same
+// machine and the same loaded program every time, so a duty or frequency
+// change on a running pin cannot fail; the one fallible call, pio_sm_init,
+// comes before the pad is touched.
+static bool gpioPwmPioStart( int idx, float frequency, float duty_cycle ) {
+    PIO pio = s_gpioPwmPio[ idx ];
+    uint sm = (uint)s_gpioPwmPioSm[ idx ];
+    uint offset = s_gpioPwmPioOffset[ pio_get_index( pio ) ];
+    uint pin = (uint)gpioDef[ idx ][ 0 ];
+
+    uint32_t count = pwmFreqPioCount( frequency, clock_get_hz( clk_sys ) );
+    uint32_t high = pwmFreqPioHighCycles( count, duty_cycle );
+
+    pio_sm_config c = pio_get_default_sm_config( ); // clkdiv 1: one cycle is one clk_sys
+    sm_config_set_wrap( &c, offset, offset + 3 );
+    sm_config_set_sideset( &c, 2, true, false ); // ".side_set 1 opt"
+    sm_config_set_sideset_pins( &c, pin );
+    sm_config_set_set_pins( &c, pin, 1 );
+    if ( pio_sm_init( pio, sm, offset, &c ) != PICO_OK ) { // stops the machine, empties the FIFOs
+        return false;
+    }
+    // The level it rests at, then the pad.
+    pio_sm_exec( pio, sm, pio_encode_set( pio_pins, ( high >= count ) ? 1u : 0u ) );
+    pio_sm_set_consecutive_pindirs( pio, sm, pin, 1, true );
+    pio_gpio_init( pio, pin );
+    if ( high == 0 || high >= count ) {
+        return true; // 0% / 100%: a constant level, the machine stays stopped
+    }
+    // ISR = the high loop's count, OSR = the low loop's (each phase is the
+    // loaded value + 2 cycles).
+    pio_sm_put( pio, sm, high - 2 );
+    pio_sm_exec( pio, sm, pio_encode_pull( false, false ) );
+    pio_sm_exec( pio, sm, pio_encode_mov( pio_isr, pio_osr ) );
+    pio_sm_put( pio, sm, count - high - 2 );
+    pio_sm_exec( pio, sm, pio_encode_pull( false, false ) );
+    pio_sm_exec( pio, sm, pio_encode_jmp( offset ) );
+    pio_sm_set_enabled( pio, sm, true );
+    return true;
+}
+
+// The note for a pin that has just moved onto a state machine (Kevin,
+// 2026-11-23: "put little prompt / warning info in the terminal about pwm
+// slices when we need to use PIO but then allow us to just use PIO"). It
+// explains and does not ask. Printed where the claim is made, so the menus, a
+// script and a slot load all get it - and once per pin per boot, because a
+// script that retunes a matched pair in a loop claims a machine on every pass.
+static uint8_t s_gpioPwmPioTold = 0;
+
+static void gpioPwmPrintPioNote( int idx ) {
+    if ( s_gpioPwmPioTold & ( 1u << idx ) ) {
+        return;
+    }
+    s_gpioPwmPioTold |= (uint8_t)( 1u << idx );
+    int partner = idx ^ 1;
+    uint32_t clkHz = clock_get_hz( clk_sys );
+    char theirs[ 12 ], top[ 12 ];
+    pwmFreqFormat( pwmFreqActual( gpioPWMFrequency[ partner ], clkHz, PWM_GEN_SLICE ),
+                   theirs, sizeof( theirs ) );
+    pwmFreqFormat( (float)clkHz / (float)PWM_FREQ_PIO_MIN_COUNT, top, sizeof( top ) );
+    Serial.printf( "\r\nnote: GPIO %d and GPIO %d share one PWM slice, and a slice has one "
+                   "frequency. GPIO %d has it at %sHz, so GPIO %d is running from a PIO "
+                   "state machine instead (PIO%u SM%d, up to %sHz). It is given back when "
+                   "GPIO %d stops, drops below 10 Hz or matches GPIO %d.\r\n",
+                   idx + 1, partner + 1, partner + 1, theirs, idx + 1,
+                   (unsigned)pio_get_index( s_gpioPwmPio[ idx ] ), (int)s_gpioPwmPioSm[ idx ],
+                   top, idx + 1, partner + 1 );
+}
+
+// The one explanation of "no state machine", printed where it is refused so a
+// script gets it too (MicroPython's wrapper only raises "PWM setup failed").
+// The menus add an OLED toast and do not print it again.
+static void gpioPwmPrintNoPio( int idx ) {
+    int partner = idx ^ 1;
+    char freqText[ 12 ];
+    pwmFreqFormat( pwmFreqActual( gpioPWMFrequency[ partner ], clock_get_hz( clk_sys ),
+                                  PWM_GEN_SLICE ),
+                   freqText, sizeof( freqText ) );
+    Serial.printf( "\r\nGPIO %d: no PIO state machine free. It shares a PWM timer with "
+                   "GPIO %d (running at %sHz), so a different frequency of 10 Hz or more "
+                   "needs a state machine of its own. Free one (stop another pin's PWM or "
+                   "a MicroPython StateMachine), match GPIO %d, or use a pin from another "
+                   "pair.\r\n",
+                   idx + 1, partner + 1, freqText, partner + 1 );
+}
+
+// The Freq editor is auditioning frequencies on a pin with the wheel. While
+// it is, the generators stay put when the pair passes THROUGH a match: a pin
+// on a state machine keeps it (no release and re-claim a detent apart, with
+// a script free to take the machine in between), and a partner on one is not
+// pulled onto the slice (the next detent would need a machine again, for the
+// wheel's own pin this time, and cap it at the machine's top).
+static bool s_gpioPwmLiveEdit = false;
+
+// A pair that has SETTLED on one slice setting needs no state machine: the
+// pin that was on one joins the slice and the machine goes back. Called
+// where a frequency is final - a script's call, a slot load, the editor's
+// way out - for either pin of the pair.
+static void gpioPwmHandBackIfMatched( int idx ) {
+    if ( s_gpioPwmLiveEdit || idx < 0 || idx > 7 ) {
+        return;
+    }
+    int onPio = gpioPwmOnPio( idx ) ? idx : ( idx ^ 1 );
+    int onSlice = onPio ^ 1;
+    if ( !gpioPwmOnPio( onPio ) || !gpioPwmOnSlice( onSlice ) ||
+         !pwmFreqSameSlice( gpioPWMFrequency[ onPio ], gpioPWMFrequency[ onSlice ],
+                            clock_get_hz( clk_sys ) ) ) {
+        return;
+    }
+    // setupPWM takes the slice path now (the settings match) and releases the
+    // machine; whether the pin has a frequency of its own is not this call's
+    // to say.
+    const uint16_t freqSetBefore = s_gpioPwmFreqSet;
+    setupPWM( onPio + 1, gpioPWMFrequency[ onPio ], gpioPWMDutyCycle[ onPio ] );
+    s_gpioPwmFreqSet = freqSetBefore;
+}
+
+// The ONE way a pin leaves a fast generator (stopPWM, and a pin dropping to
+// the timer through setupSlowPWM): its state machine goes back, or the slice
+// stops unless the partner is still on it, and a partner that was on a state
+// machine only because this pin held the slice is moved onto the slice. The
+// caller has already taken the pad away from the generator.
+static void gpioPwmLeaveFast( int idx ) {
+    if ( idx < 0 || idx > 7 || !gpioPWMEnabled[ idx ] ) {
+        return;
+    }
+    int partner = idx ^ 1;
+    if ( gpioPwmOnPio( idx ) ) {
+        gpioPwmPioRelease( idx );
+    } else if ( !gpioPwmOnSlice( partner ) ) {
+        pwm_set_enabled( pwm_gpio_to_slice_num( (uint)gpioDef[ idx ][ 0 ] ), false );
+    }
+    gpioPWMEnabled[ idx ] = false; // before the hand-back: the slice is free now
+    if ( gpioPwmOnPio( partner ) ) {
+        // "Unclaim when we don't" need it. setupPWM takes the slice path now
+        // and releases the machine; the partner keeps its frequency and duty,
+        // and whether it has a frequency of its own is not this call's to say.
+        const uint16_t freqSetBefore = s_gpioPwmFreqSet;
+        setupPWM( partner + 1, gpioPWMFrequency[ partner ], gpioPWMDutyCycle[ partner ] );
+        s_gpioPwmFreqSet = freqSetBefore;
+    }
+}
 
 // ============================================================================
 // THE central OG guard (Phase 1b-ii). Every mutating entry point in this
@@ -1236,10 +1537,17 @@ int setupSlowPWM( int gpio_pin, float frequency, float duty_cycle ) {
     gpio_set_dir( physical_pin, true );
     gpio_put( physical_pin, 0 ); // Start low
 
+    // A pin coming down from a fast generator gives it up here (this used to
+    // leave the slice running behind the re-muxed pad, and would leak a state
+    // machine now).
+    gpioPwmLeaveFast( gpio_index );
+
     // Calculate timer parameters
     // Use 1ms timer resolution for good precision
     uint32_t timer_interval_us = 1000; // 1ms intervals
-    uint32_t period_ms = (uint32_t)( 1000.0f / frequency );
+    // Nearest whole millisecond, from the function every readout uses
+    // (PwmFreqStep.h), so the screen shows the period that runs here.
+    uint32_t period_ms = pwmFreqSlowPeriodMs( frequency );
     uint32_t duty_ms = (uint32_t)( period_ms * duty_cycle );
 
     // Convert to timer ticks
@@ -1260,6 +1568,7 @@ int setupSlowPWM( int gpio_pin, float frequency, float duty_cycle ) {
     gpioPWMDutyCycle[ gpio_index ] = duty_cycle;
     gpioSlowPWMEnabled[ gpio_index ] = true;
     gpioPWMEnabled[ gpio_index ] = false; // Not using hardware PWM
+    s_gpioPwmFreqSet |= (uint16_t)( 1u << gpio_index );
 
     // Update config
     globalState.config.gpioPwmFrequency[ gpio_index ] = frequency;
@@ -1362,7 +1671,9 @@ int stopSlowPWM( int gpio_pin ) {
     gpio_set_function( physical_pin, GPIO_FUNC_SIO );
     gpio_set_dir( physical_pin, false );
 
-    // Update state tracking
+    // Update state tracking. The fast flag is never set next to the timer's,
+    // but this write must not be the one that strands a state machine.
+    gpioPwmLeaveFast( gpio_index );
     gpioPWMEnabled[ gpio_index ] = false;
     globalState.config.gpioPwmEnabled[ gpio_index ] = false;
     globalState.markDirty();
@@ -1395,6 +1706,41 @@ int setupPWM( int gpio_pin, float frequency, float duty_cycle ) {
 
     int gpio_index = gpio_pin - 1;                 // Convert to 0-based index
     int physical_pin = gpioDef[ gpio_index ][ 0 ]; // Get physical pin number
+    uint32_t clkHz = clock_get_hz( clk_sys );
+
+    // Which generator: the pair's slice, unless the partner is running on it
+    // at a setting this request is not - then a state machine of this pin's
+    // own (see gpioPwmPio* above), and the partner is not touched. Decided,
+    // claimed and set up BEFORE anything this pin has is torn down, so a
+    // refusal changes nothing.
+    int partner = gpio_index ^ 1;
+    bool wantPio = gpioPwmOnSlice( partner ) &&
+                   ( !pwmFreqSameSlice( frequency, gpioPWMFrequency[ partner ], clkHz ) ||
+                     ( s_gpioPwmLiveEdit && gpioPwmOnPio( gpio_index ) ) );
+    if ( wantPio ) {
+        // A state machine tops out at clk / 4. Keep the request inside that,
+        // so the number that is stored means the same frequency whichever
+        // generator a reloaded slot puts this pin on.
+        float pioTop = (float)clkHz / (float)PWM_FREQ_PIO_MIN_COUNT;
+        if ( frequency > pioTop ) {
+            frequency = pioTop;
+        }
+        bool fresh = !gpioPwmOnPio( gpio_index );
+        if ( fresh && !gpioPwmPioFind( gpio_index, true ) ) {
+            gpioPwmPrintNoPio( gpio_index );
+            return -5; // no state machine free
+        }
+        if ( !gpioPwmPioStart( gpio_index, frequency, duty_cycle ) ) {
+            // Not reachable - the block's pin window was checked at the claim.
+            if ( fresh ) {
+                gpioPwmPioRelease( gpio_index );
+            }
+            return -5;
+        }
+        if ( fresh ) {
+            gpioPwmPrintPioNote( gpio_index ); // why this pin is not on its PWM slice
+        }
+    }
 
     // A slow (timer) PWM on this pin dies first: left alone its 1 ms callback
     // kept gpio_put-ing the pad under the hardware PWM, and every later
@@ -1405,58 +1751,52 @@ int setupPWM( int gpio_pin, float frequency, float duty_cycle ) {
         gpioSlowPWMEnabled[ gpio_index ] = false;
     }
 
-    // Set up PWM
-    gpio_set_function( physical_pin, GPIO_FUNC_PWM );
+    if ( !wantPio ) {
+        // The slice. A state machine this pin held is not needed any more.
+        gpioPwmPioRelease( gpio_index );
+        gpio_set_function( physical_pin, GPIO_FUNC_PWM );
 
-    // Find out which PWM slice is connected to this GPIO
-    uint slice_num = pwm_gpio_to_slice_num( physical_pin );
+        // Find out which PWM slice is connected to this GPIO
+        uint slice_num = pwm_gpio_to_slice_num( physical_pin );
 
-    // Calculate PWM parameters
-    // System clock is 150MHz by default
-    float clock_freq = 150000000.0f;
-    uint32_t divider = (uint32_t)( clock_freq / ( frequency * 65536 ) ) + 1;
-    if ( divider > 255 )
-        divider = 255;
+        // The divider and count come from the function every readout uses
+        // (PwmFreqStep.h), against the clock the slice really runs from, so
+        // the screen shows the frequency that is set here. (It was a
+        // hard-coded 150 MHz and a truncated count: every request ran a
+        // little fast, and "62.5 MHz" was 75.) With the partner on the slice
+        // these are the numbers it already holds - that is what sent this
+        // request here - so the partner does not move.
+        uint32_t divider, count;
+        pwmFreqSliceParams( frequency, clkHz, &divider, &count );
+        uint32_t wrap = count - 1;
 
-    uint32_t wrap = (uint32_t)( clock_freq / ( frequency * divider ) ) - 1;
-    if ( wrap > 65535 )
-        wrap = 65535;
+        // Set the PWM parameters
+        pwm_set_clkdiv( slice_num, divider );
+        pwm_set_wrap( slice_num, wrap );
 
-    // Set the PWM parameters
-    pwm_set_clkdiv( slice_num, divider );
-    pwm_set_wrap( slice_num, wrap );
+        // Set duty cycle
+        uint32_t level = (uint32_t)( duty_cycle * ( wrap + 1 ) );
+        pwm_set_gpio_level( physical_pin, level );
 
-    // Set duty cycle
-    uint32_t level = (uint32_t)( duty_cycle * ( wrap + 1 ) );
-    pwm_set_gpio_level( physical_pin, level );
-
-    // Enable PWM
-    pwm_set_enabled( slice_num, true );
-
-    // The slice is SHARED with the neighbouring routable GPIO (pins 20/21,
-    // 22/23, 24/25, 26/27 = GPIO 1/2, 3/4, 5/6, 7/8): clkdiv and wrap are per
-    // slice, so a live sibling now runs at this frequency. Keep its DUTY by
-    // recomputing its level for the new wrap and record the shared frequency.
-    {
-        int sib = gpio_index ^ 1;
-        if ( sib >= 0 && sib <= 7 && sib != gpio_index && gpioPWMEnabled[ sib ] ) {
-            pwm_set_gpio_level( gpioDef[ sib ][ 0 ],
-                                (uint32_t)( gpioPWMDutyCycle[ sib ] * ( wrap + 1 ) ) );
-            gpioPWMFrequency[ sib ] = frequency;
-            globalState.config.gpioPwmFrequency[ sib ] = frequency;
-        }
+        // Enable PWM
+        pwm_set_enabled( slice_num, true );
     }
 
     // Update state tracking
     gpioPWMFrequency[ gpio_index ] = frequency;
     gpioPWMDutyCycle[ gpio_index ] = duty_cycle;
     gpioPWMEnabled[ gpio_index ] = true;
+    s_gpioPwmFreqSet |= (uint16_t)( 1u << gpio_index );
 
     // Update config
     globalState.config.gpioPwmFrequency[ gpio_index ] = frequency;
     globalState.config.gpioPwmDutyCycle[ gpio_index ] = duty_cycle;
     globalState.config.gpioPwmEnabled[ gpio_index ] = true;
     globalState.markDirty();
+
+    // The slice now runs what the partner's state machine was claimed to
+    // make: the partner joins it and the machine goes back.
+    gpioPwmHandBackIfMatched( gpio_index );
 
     return 0; // Success
 }
@@ -1548,22 +1888,13 @@ int stopPWM( int gpio_pin ) {
         return stopSlowPWM( gpio_pin );
     }
 
-    // Regular hardware PWM
-    // Find out which PWM slice is connected to this GPIO
-    uint slice_num = pwm_gpio_to_slice_num( physical_pin );
-
-    // Disable the slice only when the sibling channel is idle: the slice is
-    // shared (see setupPWM), and halting it froze the neighbour's PWM at
-    // whatever level it was at while its flags still said "running".
-    {
-        int sib = gpio_index ^ 1;
-        if ( !( sib >= 0 && sib <= 7 && sib != gpio_index && gpioPWMEnabled[ sib ] ) ) {
-            pwm_set_enabled( slice_num, false );
-        }
-    }
-
-    // Set pin back to SIO function
+    // The pad leaves its generator first, then the generator is given up:
+    // the state machine goes back, or the slice stops unless the partner is
+    // still on it (halting it froze the neighbour's PWM at whatever level it
+    // was at while its flags still said "running") - and a partner that was
+    // on a state machine only because this pin held the slice moves onto it.
     gpio_set_function( physical_pin, GPIO_FUNC_SIO );
+    gpioPwmLeaveFast( gpio_index );
 
     // Update state tracking
     gpioPWMEnabled[ gpio_index ] = false;
@@ -1957,6 +2288,12 @@ void applyStateGpioToHardware(void) {
     // put the dirty flag back - setupPWM marks dirty and this is a LOAD.
     {
         bool wasDirty = globalState.isDirty();
+        // Two passes: a frequency only the slice can make (above a state
+        // machine's clk / 4 top) is armed before its pair partner, whichever
+        // of the two comes first by number - otherwise the partner would take
+        // the slice and leave it the state machine's top instead.
+        uint32_t clkHz = clock_get_hz(clk_sys);
+        for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i <= 7; i++) {
             if (!globalState.config.gpioPwmEnabled[i]) continue;
             if (gpioPWMEnabled[i] || gpioSlowPWMEnabled[i]) continue;   // already live
@@ -1965,7 +2302,16 @@ void applyStateGpioToHardware(void) {
             float f = globalState.config.gpioPwmFrequency[i];
             float d = globalState.config.gpioPwmDutyCycle[i];
             if (f < 0.01f || f > 62500000.0f || d < 0.0f || d > 1.0f) continue;
-            setupPWM(i + 1, f, d);
+            bool sliceOnly = f > (float)clkHz / (float)PWM_FREQ_PIO_MIN_COUNT * 1.001f;
+            if (sliceOnly != (pass == 0)) continue;
+            // A saved pair can hold two frequencies now, so this can be the
+            // first state-machine claim after boot. If there is none
+            // (setupPWM has printed why), the pin is NOT running: drop the
+            // flag instead of leaving the ghost "PWM" owner this loop exists
+            // to prevent.
+            if (setupPWM(i + 1, f, d) != 0) {
+                globalState.config.gpioPwmEnabled[i] = false;
+            }
         }
         if (!wasDirty) globalState.clearDirty();
     }
@@ -3058,18 +3404,78 @@ enum GpioCarouselItem {
 // 0 = pulldown, 1 = pullup, 2 = none, 3 = bus keeper.
 static const char* gpioPullNames[ 4 ] = { "down", "up", "none", "keep" };
 
-// Short frequency text that fits both the LED matrix and the option row.
-static void gpioFormatFrequency( float freq, char* buf, size_t bufLen ) {
-    if ( freq >= 1000000.0f ) {
-        snprintf( buf, bufLen, "%.1fM", (double)( freq / 1000000.0f ) );
-    } else if ( freq >= 1000.0f ) {
-        snprintf( buf, bufLen, "%.1fk", (double)( freq / 1000.0f ) );
-    } else if ( freq >= 100.0f ) {
-        snprintf( buf, bufLen, "%.0f", (double)freq );
-    } else if ( freq >= 10.0f ) {
-        snprintf( buf, bufLen, "%.1f", (double)freq );
-    } else {
-        snprintf( buf, bufLen, "%.2f", (double)freq );
+// The frequency a pin really runs at for the request stored in
+// gpioPWMFrequency[] (PwmFreqStep.h: the timer's whole milliseconds below
+// 10 Hz, the slice's whole divider and count above). Every screen shows this,
+// never the request - "only show frequencies that can actually be generated"
+// (Kevin, 2026-11-23).
+float gpioPwmRealFrequency( int gpioIdx ) {
+    if ( gpioIdx < 0 || gpioIdx > 9 ) {
+        return 0.0f;
+    }
+    return pwmFreqActual( gpioPWMFrequency[ gpioIdx ], clock_get_hz( clk_sys ),
+                          gpioPwmOnPio( gpioIdx ) ? PWM_GEN_PIO : PWM_GEN_SLICE );
+}
+
+// Short text for what a request of `freq` puts on THIS pin, on the generator
+// it is on right now, for the editor and the Set Pins list: engineering
+// notation from 1 kHz, six characters at most: "0.500", "10.0", "440",
+// "1.000k", "44.10k", "75.00M".
+static void gpioFormatFrequency( int gpioIdx, float freq, char* buf, size_t bufLen ) {
+    pwmFreqFormat( pwmFreqActual( freq, clock_get_hz( clk_sys ),
+                                  gpioPwmOnPio( gpioIdx ) ? PWM_GEN_PIO : PWM_GEN_SLICE ),
+                   buf, bufLen );
+}
+
+// Where a pin that has never had a frequency starts when PWM is turned on
+// from the board: 10 Hz until one has been confirmed in a Freq editor, then
+// that one, so a second pin starts where the first was left (Kevin,
+// 2026-11-22). It is a starting point and nothing more: a pin that has had a
+// frequency of its own (s_gpioPwmFreqSet) comes back on that, and this never
+// moves a pin that is running (Kevin, 2026-11-23: "I just meant it should
+// start there in the adjustment if it's never been set").
+// ponytail: RAM only, back to 10 Hz after a reboot; make it a config key if
+// that turns out to matter.
+static float s_gpioPwmLastFreq = 10.0f;
+
+// The request this pin's pair partner is running on their shared slice, or 0
+// when the slice is free (gpioPwmPio* near the top of this file has the whole
+// story of the pairs). A pin with a partner there needs a state machine for
+// any other frequency of 10 Hz or more.
+static float gpioPwmPartnerRequest( int gpioIdx ) {
+    if ( gpioIdx < 0 || gpioIdx > 7 ) {
+        return 0.0f;
+    }
+    int partner = gpioIdx ^ 1;
+    return gpioPwmOnSlice( partner ) ? gpioPWMFrequency[ partner ] : 0.0f;
+}
+
+// The error for "no state machine free", on the panel: held with a bounded,
+// serviced wait, cut short by a key or the wheel button. (Not oled.oledHold:
+// every editor frame goes out through clearPrintShowRich's priority flush,
+// which bypasses the hold gate, and clearPrintShow's own waitToFinish does
+// nothing.) setupPWM has already printed the reason when it was the one that
+// refused; `print` is for the wheel, which stops at the partner's frequency
+// without asking. The caller repaints its frame and resyncs the wheel.
+static void gpioPwmNoPioNotice( int gpioIdx, bool print ) {
+    if ( print ) {
+        gpioPwmPrintNoPio( gpioIdx );
+    }
+    if ( !oled.oledConnected ) {
+        return; // the terminal line is the whole notice
+    }
+    char toast[ 32 ];
+    snprintf( toast, sizeof( toast ), "no PIO free\nshares GPIO %d", ( gpioIdx ^ 1 ) + 1 );
+    oled.clearPrintShow( toast, 2, 0 ); // the (text, size, wait) overload; the wait does nothing
+    ReadingDisplay::resetLastShown( );
+    unsigned long start = millis( );
+    while ( millis( ) - start < 1200 ) {
+        rotaryEncoderStuff( );
+        jOS.serviceInner( );
+        if ( Serial.available( ) > 0 ||
+             ( millis( ) - start > 300 && isEncoderButtonPhysicallyPressed( ) ) ) {
+            break;
+        }
     }
 }
 
@@ -3112,35 +3518,36 @@ static void gpioCarouselItemState( int gpioIdx, int item, char* buf,
     }
 }
 
-// One carousel frame: OLED gets a header row (the pin's name) plus the
-// focused option as "< Dir  out >" via clearPrintShowRich, and the terminal
-// gets the same on one overwritten line.
+// One CHOOSING frame: a small header over "< item  state >", and the same on
+// one overwritten terminal line. The arrows are what say "turn to pick" -
+// every screen that edits a value paints it big through bcdDrawFrame
+// instead, so the two never look alike (Kevin, 2026-11-23: the PWM Freq /
+// Duty picker and the adjust it opens used to be the same frame).
 //
 // The LED matrix is deliberately untouched - the highlighted net IS this
 // pin's net, and painting the option name over it hid the circuit the user
 // is configuring (Kevin's ruling).
-static void gpioCarouselDrawFrame( int gpioIdx, int item ) {
-    static const char* itemNames[ 4 ] = { "Dir", "PWM", "Pulls", "BCD" };
-    const char* itemName = itemNames[ item ];
-    char stateText[ 16 ];
-    gpioCarouselItemState( gpioIdx, item, stateText, sizeof( stateText ) );
-
-    char pinLabelSerial[ 16 ];
-    bcdPinLabel( gpioIdx, pinLabelSerial, sizeof( pinLabelSerial ) );
-
+static void gpioChoiceDrawFrame( const char* header, const char* itemName,
+                                 const char* stateText ) {
+    bool haveState = ( stateText != nullptr && stateText[ 0 ] != '\0' );
     if ( oled.oledConnected ) {
         char optionText[ 24 ];
-        if ( stateText[ 0 ] != '\0' ) {
-            snprintf( optionText, sizeof( optionText ), "< %s  %s >", itemName,
-                      stateText );
+        if ( haveState ) {
+            // Two spaces while the row stays inside 15 characters - what
+            // Pragmatism 8pt fits across 128 px ("< Pulls  keep >") - and one
+            // for the wide ones ("< Freq 75.00M >").
+            const char* gap =
+                ( strlen( itemName ) + strlen( stateText ) <= 9 ) ? "  " : " ";
+            snprintf( optionText, sizeof( optionText ), "< %s%s%s >", itemName,
+                      gap, stateText );
         } else {
             snprintf( optionText, sizeof( optionText ), "< %s >", itemName );
         }
         // Header in Andale Mono 5pt (index 12, the ReadingDisplay header
         // idiom, pinned to its 7px cap height); option row in Pragmatism 8pt
-        // (index 19) - "< Pulls  keep >" still fits 128px there.
+        // (index 19).
         OledTextRow rows[ 2 ] = { };
-        rows[ 0 ].segs[ 0 ] = { pinLabelSerial, 12, OLED_ALIGN_INHERIT };
+        rows[ 0 ].segs[ 0 ] = { header, 12, OLED_ALIGN_INHERIT };
         rows[ 0 ].segCount = 1;
         rows[ 0 ].align = OLED_ALIGN_CENTER;
         rows[ 0 ].fixedH = 7;
@@ -3148,16 +3555,16 @@ static void gpioCarouselDrawFrame( int gpioIdx, int item ) {
         rows[ 1 ].segCount = 1;
         rows[ 1 ].align = OLED_ALIGN_CENTER;
         oled.clearPrintShowRich( rows, 2, 1, true, true, true );
-        ReadingDisplay::resetLastShown( ); // a sub-editor's first frame goes through ReadingDisplay::show, which dedupes on lastLine
+        ReadingDisplay::resetLastShown( ); // the next editor frame goes through ReadingDisplay::show, which dedupes on lastLine
     }
 
     // Serial is the whole readout on a board with no OLED (the LED matrix
     // used to be the fallback) - one overwritten line, not a scroll.
     Serial.print( "\r  " );
-    Serial.print( pinLabelSerial );
+    Serial.print( header );
     Serial.print( ": " );
     Serial.print( itemName );
-    if ( stateText[ 0 ] != '\0' ) {
+    if ( haveState ) {
         Serial.print( "  " );
         Serial.print( stateText );
     }
@@ -3165,36 +3572,48 @@ static void gpioCarouselDrawFrame( int gpioIdx, int item ) {
     Serial.flush( );
 }
 
-// Frequency changes cross the 10 Hz slow/fast boundary through a full
-// stop+setup: setPWMFrequency() REFUSES the slow->fast crossing (it routes
-// to setSlowPWMFrequency, whose <=10 Hz validation returns -2 without ever
-// reaching the hardware-PWM path), and the fast->slow crossing via
-// setupPWM()->setupSlowPWM() re-muxes the pin to SIO but leaves the PWM
-// slice enabled behind it with gpioSlowPWMEnabled/gpioPWMEnabled then
-// disagreeing about who owns the pin. stopPWM() first (it routes to
-// stopSlowPWM() itself when the slow flag is set) makes either direction
-// clean; non-crossing changes stay on setPWMFrequency(), which re-setups in
-// place. The cancel-restore path goes through here too, so restoring an
-// entry value that sat on the other side of the boundary works.
-static void gpioPwmApplyFrequency( int gpioIdx, float freq ) {
+// One options-carousel frame: the pin's name over the focused option and
+// what it is set to right now.
+static void gpioCarouselDrawFrame( int gpioIdx, int item ) {
+    static const char* itemNames[ 4 ] = { "Dir", "PWM", "Pulls", "BCD" };
+    char stateText[ 16 ];
+    gpioCarouselItemState( gpioIdx, item, stateText, sizeof( stateText ) );
+    char pinLabel[ 16 ];
+    bcdPinLabel( gpioIdx, pinLabel, sizeof( pinLabel ) );
+    gpioChoiceDrawFrame( pinLabel, itemNames[ item ], stateText );
+}
+
+// The editor's one way to put a frequency on a running pin. setupPWM routes
+// it - the timer below 10 Hz, the pair's slice, or a state machine of the
+// pin's own when the partner has the slice at another frequency - and crosses
+// between them cleanly in either direction (setPWMFrequency() cannot: it
+// routes by the generator the pin is on and refuses the slow->fast crossing).
+// The request goes on the millihertz grid first, which is what a slot's
+// three-decimal text holds exactly. The cancel-restore path comes through
+// here too.
+//
+// Returns false, with nothing changed, when the pin would need a state
+// machine and none is free (setupPWM has printed why).
+static bool gpioPwmApplyFrequency( int gpioIdx, float freq ) {
     if ( freq < 0.01f ) {
         freq = 0.01f;
     }
     if ( freq > 62500000.0f ) {
         freq = 62500000.0f;
     }
-    bool isSlow = gpioSlowPWMEnabled[ gpioIdx ];
-    bool wantSlow = ( freq < 10.0f );
-    if ( isSlow != wantSlow ) {
-        float duty = gpioPWMDutyCycle[ gpioIdx ];
-        if ( duty < 0.0f || duty > 1.0f ) {
-            duty = 0.5f;
-        }
-        stopPWM( gpioIdx + 1 );
-        setupPWM( gpioIdx + 1, freq, duty ); // < 10 Hz delegates to slow PWM
-    } else {
-        setPWMFrequency( gpioIdx + 1, freq );
+    // ... unless it already is the partner's slice setting (the wheel's
+    // no-machine walk hands back the partner's own number): at tens of hertz
+    // the slice's counts sit closer than a millihertz, and rounding could
+    // turn "join the partner" into "needs a state machine".
+    float theirs = gpioPwmPartnerRequest( gpioIdx );
+    if ( !( theirs > 0.0f && pwmFreqSameSlice( freq, theirs, clock_get_hz( clk_sys ) ) ) ) {
+        freq = (float)( (double)(int64_t)( (double)freq * 1000.0 + 0.5 ) / 1000.0 );
     }
+    float duty = gpioPWMDutyCycle[ gpioIdx ];
+    if ( duty < 0.0f || duty > 1.0f ) {
+        duty = 0.5f;
+    }
+    return setupPWM( gpioIdx + 1, freq, duty ) == 0;
 }
 
 // Sub-editor frame label: "GPIO 2 Dir", "Tx Pull". Every editor frame
@@ -3363,36 +3782,251 @@ static int gpioPullsEditor( int gpioIdx ) {
     return -1; // unreachable
 }
 
-// Live Freq/Duty adjust (the PWM sub-editor's leaf). Encoder-accelerated;
-// every detent batch lands on the pin immediately. Frequency steps are
-// MULTIPLICATIVE (~2% per accelerated step) - the range spans 0.01 Hz to
-// 62.5 MHz, so linear Hz steps would be useless at both ends; Medium
-// acceleration makes a hard spin sweep decades. Duty is linear 1% steps on
-// Slow. Click keeps the value (the setup/set functions already persisted
-// it + markDirty); hold restores the entry value through the same
-// crossing-aware apply path.
+// A frequency typed on the terminal while a Freq editor is open (Kevin,
+// 2026-11-23): "440", "0.5", "44.1k", "1M", then Enter. Any byte used to
+// leave the GPIO menus; a number is the exception, because here it can mean
+// only one thing. The line shows in place of the value while it is typed,
+// nothing reaches the pin before Enter, and once a line has started every
+// byte up to its Enter is consumed here whether the line is good or not -
+// "khz" left in the port would run k, h and z as main-menu commands.
+struct GpioPwmTyped {
+    char text[ 12 ];
+    uint8_t len;
+};
+enum {
+    PWM_TYPED_NONE = 0, // nothing arrived
+    PWM_TYPED_CHANGED,  // the line changed (or was dropped): repaint
+    PWM_TYPED_ENTER,    // Enter on a number: *hz is it
+    PWM_TYPED_LEAVE,    // not a number: the old "any key leaves", byte consumed
+};
+
+static int gpioPwmTypedPoll( GpioPwmTyped& t, float* hz ) {
+    int result = PWM_TYPED_NONE;
+    while ( Serial.available( ) > 0 ) {
+        int c = Serial.read( );
+        if ( t.len == 0 ) {
+            if ( ( c >= '0' && c <= '9' ) || c == '.' ) {
+                t.text[ t.len++ ] = (char)c;
+                t.text[ t.len ] = '\0';
+                result = PWM_TYPED_CHANGED;
+                continue;
+            }
+            return PWM_TYPED_LEAVE;
+        }
+        if ( c == '\r' || c == '\n' ) {
+            if ( c == '\r' ) {
+                // CR LF is one Enter. The LF can trail by a USB packet, and
+                // left in the port it is the next screen's "any key".
+                unsigned long waitStart = millis( );
+                while ( Serial.available( ) == 0 && millis( ) - waitStart < 3 ) {
+                }
+                if ( Serial.peek( ) == '\n' ) {
+                    Serial.read( );
+                }
+            }
+            bool ok = ( pwmFreqParse( t.text, hz ) == 1 );
+            t.len = 0;
+            t.text[ 0 ] = '\0';
+            return ok ? PWM_TYPED_ENTER : PWM_TYPED_CHANGED;
+        }
+        if ( c == 0x08 || c == 0x7F ) { // backspace; the last one drops the line
+            t.text[ --t.len ] = '\0';
+            result = PWM_TYPED_CHANGED;
+            continue;
+        }
+        if ( c < 0x20 ) {
+            // Esc drops the line and stays. Ctrl-C and the app's own control
+            // bytes drop it and leave, as they always did.
+            t.len = 0;
+            t.text[ 0 ] = '\0';
+            return ( c == 0x1B ) ? PWM_TYPED_CHANGED : PWM_TYPED_LEAVE;
+        }
+        if ( t.len < sizeof( t.text ) - 1 ) {
+            t.text[ t.len++ ] = (char)c;
+            t.text[ t.len ] = '\0';
+            result = PWM_TYPED_CHANGED;
+        }
+    }
+    return result;
+}
+
+// What the value row shows: the line being typed, with a cursor, or `live`.
+static const char* gpioPwmTypedShown( const GpioPwmTyped& t, const char* live,
+                                      char* buf, size_t bufLen ) {
+    if ( t.len == 0 ) {
+        return live;
+    }
+    snprintf( buf, bufLen, "%s_", t.text );
+    return buf;
+}
+
+// Frequency by digits ([clickwheel] pwm_freq_entry = digits; Kevin,
+// 2026-11-22): whole hertz, typed with the wheel. A turn picks 0-9 for the
+// last digit, a click (probe Connect) keeps it and adds the next, a hold
+// (probe Remove) sets the pin to the number on the screen - the text entry's
+// gestures (Menus.cpp getActionString). It is the one editor here where a
+// hold KEEPS, so the frame says so. Nothing reaches the pin before the hold:
+// 4, 44, 441 on the way to 44100 would drag a running pin through the 10 Hz
+// slow/fast crossing. A hold on 0 changes nothing, which is the wheel's way
+// out; a number past the top of the range lands on the top (clk / 2).
+// A number typed on the terminal replaces the digits on the screen until its
+// Enter (or the hold) sets it; a turn or a click goes back to the digits.
+// ponytail: no backspace and no decimal point on the wheel - a wrong digit
+// is a re-entry, and anything below 1 Hz is the scroll editor's or the
+// terminal's.
+static int gpioPwmFreqDigits( int gpioIdx ) {
+    encoderButtonState = IDLE;
+    lastButtonEncoderState = IDLE;
+
+    const long kCountsPerDetent = 8; // gpioPwmParamAdjust's
+    const int kMaxDigits = 8;        // 62500000
+    long lastEncoderPosition = encoderPosition;
+
+    char digits[ kMaxDigits + 1 ] = "0";
+    int count = 1;
+
+    bool probeClickArmed = false;
+    bool probeHoldArmed = false;
+
+    GpioPwmTyped typed = { "", 0 };
+    float typedHz = 0.0f;
+    char shown[ 16 ];
+
+    char frameLabel[ 24 ]; // "GPIO 8 Hz  hold=set": inside the 21-char header
+    gpioEditorFrameLabel( gpioIdx, "Hz  hold=set", frameLabel,
+                          sizeof( frameLabel ) );
+    bcdDrawFrame( frameLabel, digits );
+
+    while ( true ) {
+        rotaryEncoderStuff( );
+        jOS.serviceInner( );
+        probing.justReadProbe( true );
+
+        int probeState = probeButton.getButtonState( );
+        if ( !probeClickArmed && probeState != 2 ) {
+            probeClickArmed = true;
+        }
+        if ( !probeHoldArmed && probeState != 1 ) {
+            probeHoldArmed = true;
+        }
+
+        int typedEvent = gpioPwmTypedPoll( typed, &typedHz );
+        if ( typedEvent == PWM_TYPED_LEAVE ) {
+            return -2; // nothing was applied
+        }
+        if ( typedEvent == PWM_TYPED_CHANGED ) {
+            bcdDrawFrame( frameLabel, gpioPwmTypedShown( typed, digits, shown,
+                                                         sizeof( shown ) ) );
+        }
+
+        // Hold, or Enter on a typed line: set what the screen shows.
+        if ( typedEvent == PWM_TYPED_ENTER || encoderButtonState == HELD ||
+             ( probeHoldArmed && probeState == 1 ) ) {
+            encoderButtonState = IDLE;
+            float hz = typedHz;
+            if ( typedEvent != PWM_TYPED_ENTER ) {
+                hz = (float)atol( digits );
+                if ( typed.len > 0 && pwmFreqParse( typed.text, &hz ) != 1 ) {
+                    hz = 0.0f; // a half-typed line is not a number
+                }
+            }
+            if ( hz <= 0.0f ) {
+                return -1; // nothing entered: the pin keeps what it had
+            }
+            if ( !gpioPwmApplyFrequency( gpioIdx, hz ) ) { // clamps to the range
+                // No state machine for it. Out, not back to the digits: there
+                // is no backspace here, so staying would leave only this
+                // number to set again.
+                gpioPwmNoPioNotice( gpioIdx, false );
+                return -1;
+            }
+            s_gpioPwmLastFreq = gpioPWMFrequency[ gpioIdx ]; // what landed
+            return 0;
+        }
+
+        // Click: this digit stays, the next one starts at 0.
+        if ( ( encoderButtonState == RELEASED && lastButtonEncoderState == PRESSED ) ||
+             ( probeClickArmed && probeState == 2 ) ) {
+            encoderButtonState = IDLE;
+            lastButtonEncoderState = IDLE;
+            probeClickArmed = false; // a NEW press for the next digit
+            typed.len = 0; // the wheel takes the screen back
+            if ( count < kMaxDigits ) {
+                digits[ count++ ] = '0';
+                digits[ count ] = '\0';
+                bcdDrawFrame( frameLabel, digits );
+            }
+            // Each digit starts a clean detent away from its neighbours: a
+            // part-turn left over from the last one (or the click's own
+            // jiggle) must not tip the fresh 0 (gpioPwmEditor's resync).
+            lastEncoderPosition = encoderPosition;
+            continue;
+        }
+
+        long encoderDelta = -( encoderPosition - lastEncoderPosition );
+        int detents = (int)( encoderDelta / kCountsPerDetent );
+        if ( detents != 0 ) {
+            lastEncoderPosition -= (long)detents * kCountsPerDetent;
+            typed.len = 0; // the wheel takes the screen back
+            int d = digits[ count - 1 ] - '0';
+            digits[ count - 1 ] = (char)( '0' + ( ( d + detents ) % 10 + 10 ) % 10 );
+            bcdDrawFrame( frameLabel, digits );
+        }
+    }
+
+    return -1; // unreachable
+}
+
+// Live Freq/Duty adjust (the PWM sub-editor's leaf). Every detent lands on
+// the pin immediately. Frequency: one detent is one step, and the step is a
+// digit of the value picked by how fast the wheel is turning (PwmFreqStep.h -
+// a slow detent moves the readout's last place, a spin walks the leading
+// digit, so 10 Hz to the top is a few turns and it still lands on round
+// numbers). Duty is linear 1% steps on the Slow accelerator. Click keeps the
+// value (the setup/set functions already persisted it + markDirty); hold
+// restores the entry value through the same crossing-aware apply path. A
+// frequency typed on the terminal (gpioPwmTypedPoll) shows in place of the
+// value and lands on Enter or the click; a turn drops it.
 static int gpioPwmParamAdjust( int gpioIdx, bool isFreq ) {
     encoderButtonState = IDLE;
     lastButtonEncoderState = IDLE;
 
-    EncoderAccelerator accelerator =
-        isFreq ? EncoderAccelerator::Medium( ) : EncoderAccelerator::Slow( );
+    EncoderAccelerator accelerator = EncoderAccelerator::Slow( );
     long lastEncoderPosition = encoderPosition;
     float encoderAccumulator = 0.0f;
+
+    // Frequency only. Raw counts per detent on the V5's wheel (the encoder
+    // driver's own rotaryDivider default); the remainder stays in
+    // lastEncoderPosition so the trip points sit a full detent apart.
+    const long kCountsPerDetent = 8;
+    int freqGear = 0;
+    int freqLastDir = 0;
+    unsigned long freqLastStepMs = 0;
 
     float entryValue =
         isFreq ? gpioPWMFrequency[ gpioIdx ] : gpioPWMDutyCycle[ gpioIdx ];
     float value = entryValue;
+    // Every live step re-runs setupPWM, which marks the pin as having a
+    // frequency of its own. Only a confirmed Freq is that.
+    const uint16_t freqSetAtEntry = s_gpioPwmFreqSet;
+    // And every live step is an audition, not a setting (s_gpioPwmLiveEdit):
+    // each way out clears it, and whatever the pin is left on - the entry
+    // value restored, or the one confirmed - is then settled.
+    s_gpioPwmLiveEdit = isFreq;
 
     bool probeConfirmArmed = false;
     bool probeCancelArmed = false;
+
+    GpioPwmTyped typed = { "", 0 }; // Freq only
+    float typedHz = 0.0f;
+    char shown[ 16 ];
 
     char frameLabel[ 20 ];
     gpioEditorFrameLabel( gpioIdx, isFreq ? "Freq" : "Duty", frameLabel,
                           sizeof( frameLabel ) );
     char valueText[ 16 ];
     if ( isFreq ) {
-        gpioFormatFrequency( value, valueText, sizeof( valueText ) );
+        gpioFormatFrequency( gpioIdx, value, valueText, sizeof( valueText ) );
     } else {
         snprintf( valueText, sizeof( valueText ), "%d%%",
                   (int)( value * 100.0f + 0.5f ) );
@@ -3412,12 +4046,20 @@ static int gpioPwmParamAdjust( int gpioIdx, bool isFreq ) {
             probeCancelArmed = true;
         }
 
-        // Serial byte: restore the entry value, then propagate the full
-        // exit. (PWM is NOT the live counter - bcdAdjust keeps whatever the
-        // wheel put on the pins because the pins ARE the value; a frequency
-        // the user was only auditioning has no such claim.)
-        if ( Serial.available( ) > 0 ) {
+        // The terminal. For Freq a typed number is taken (see
+        // gpioPwmTypedPoll): Enter sets the pin and confirms. Any other byte
+        // restores the entry value and propagates the full exit. (PWM is NOT
+        // the live counter - bcdAdjust keeps whatever the wheel put on the
+        // pins because the pins ARE the value; a frequency the user was only
+        // auditioning has no such claim.)
+        int typedEvent = PWM_TYPED_NONE;
+        if ( isFreq ) {
+            typedEvent = gpioPwmTypedPoll( typed, &typedHz );
+        } else if ( Serial.available( ) > 0 ) {
             Serial.read( );
+            typedEvent = PWM_TYPED_LEAVE;
+        }
+        if ( typedEvent == PWM_TYPED_LEAVE ) {
             if ( value != entryValue ) {
                 if ( isFreq ) {
                     gpioPwmApplyFrequency( gpioIdx, entryValue );
@@ -3425,7 +4067,14 @@ static int gpioPwmParamAdjust( int gpioIdx, bool isFreq ) {
                     setPWMDutyCycle( gpioIdx + 1, entryValue );
                 }
             }
+            s_gpioPwmFreqSet = freqSetAtEntry;
+            s_gpioPwmLiveEdit = false;
+            gpioPwmHandBackIfMatched( gpioIdx );
             return -2;
+        }
+        if ( typedEvent == PWM_TYPED_CHANGED ) {
+            bcdDrawFrame( frameLabel, gpioPwmTypedShown( typed, valueText, shown,
+                                                         sizeof( shown ) ) );
         }
 
         // Cancel: restore the entry value on the pin (same routed path the
@@ -3440,47 +4089,111 @@ static int gpioPwmParamAdjust( int gpioIdx, bool isFreq ) {
                     setPWMDutyCycle( gpioIdx + 1, entryValue );
                 }
             }
+            s_gpioPwmFreqSet = freqSetAtEntry;
+            s_gpioPwmLiveEdit = false;
+            gpioPwmHandBackIfMatched( gpioIdx );
             return -1;
         }
 
-        // Confirm: the value is already live and persisted.
-        if ( ( encoderButtonState == RELEASED && lastButtonEncoderState == PRESSED ) ||
+        // Confirm: the value is already live and persisted - unless a typed
+        // line is on the screen, and then THAT is what a confirm sets.
+        if ( typedEvent == PWM_TYPED_ENTER ||
+             ( encoderButtonState == RELEASED && lastButtonEncoderState == PRESSED ) ||
              ( probeConfirmArmed && probeState == 2 ) ) {
             encoderButtonState = IDLE;
+            if ( typedEvent == PWM_TYPED_ENTER ||
+                 ( typed.len > 0 && pwmFreqParse( typed.text, &typedHz ) == 1 ) ) {
+                if ( !gpioPwmApplyFrequency( gpioIdx, typedHz ) ) { // clamps to the range
+                    // No state machine for it: say so and stay, on what the
+                    // pin still has.
+                    gpioPwmNoPioNotice( gpioIdx, false );
+                    typed.len = 0;
+                    lastEncoderPosition = encoderPosition;
+                    lastButtonEncoderState = IDLE;
+                    bcdDrawFrame( frameLabel, valueText );
+                    continue;
+                }
+                value = gpioPWMFrequency[ gpioIdx ]; // what landed
+            }
+            s_gpioPwmFreqSet = freqSetAtEntry;
+            if ( isFreq ) {
+                s_gpioPwmFreqSet |= (uint16_t)( 1u << gpioIdx ); // this pin's own now
+                s_gpioPwmLastFreq = value; // a never-set pin's PWM starts here
+            }
+            s_gpioPwmLiveEdit = false;
+            gpioPwmHandBackIfMatched( gpioIdx );
             return 0;
         }
 
         long currentEncoderPosition = encoderPosition;
         long encoderDelta = -( currentEncoderPosition - lastEncoderPosition );
-        if ( encoderDelta != 0 ) {
+        if ( isFreq ) {
+            int detents = (int)( encoderDelta / kCountsPerDetent );
+            if ( detents != 0 ) {
+                lastEncoderPosition -= (long)detents * kCountsPerDetent;
+                if ( typed.len > 0 ) {
+                    typed.len = 0; // the wheel takes the screen back
+                    bcdDrawFrame( frameLabel, valueText );
+                }
+                int dir = ( detents > 0 ) ? 1 : -1;
+                // Each detent goes to the next frequency the pin can really
+                // make (PwmFreqStep.h), from the one on the screen. With the
+                // partner on the pair's slice, 10 Hz and up is a state
+                // machine's range if this pin has one or could get one right
+                // now (asked, not claimed). If it could not, the wheel has
+                // the timer's range and the partner's frequency, which is all
+                // the slice has for it.
+                float theirs = gpioPwmPartnerRequest( gpioIdx );
+                bool ownGen = theirs > 0.0f && ( gpioPwmOnPio( gpioIdx ) ||
+                                                 gpioPwmPioFind( gpioIdx, false ) );
+                int gen = ownGen ? PWM_GEN_PIO : PWM_GEN_SLICE;
+                float pinned = ( theirs > 0.0f && !ownGen ) ? theirs : 0.0f;
+                uint32_t clkHz = clock_get_hz( clk_sys );
+                float shown = gpioPwmRealFrequency( gpioIdx );
+                float next = value;
+                for ( int i = 0; i < detents * dir; i++ ) {
+                    unsigned long now = millis( );
+                    freqGear = pwmFreqNextGear( freqGear, dir == freqLastDir,
+                                                now - freqLastStepMs );
+                    freqLastDir = dir;
+                    freqLastStepMs = now;
+                    float step = pwmFreqStepFrom( shown, dir, freqGear, clkHz, gen, pinned );
+                    if ( step <= 0.0f ) {
+                        break; // nowhere further
+                    }
+                    next = step;
+                    shown = pwmFreqActual( next, clkHz, gen );
+                }
+                if ( next != value && gpioPwmApplyFrequency( gpioIdx, next ) ) {
+                    value = gpioPWMFrequency[ gpioIdx ]; // read back what landed
+                    gpioFormatFrequency( gpioIdx, value, valueText, sizeof( valueText ) );
+                    bcdDrawFrame( frameLabel, valueText );
+                } else if ( next != value || ( pinned > 0.0f && dir > 0 ) ) {
+                    // Refused for want of a state machine (setupPWM printed
+                    // why), or pushed past the partner's frequency with none
+                    // to go further on.
+                    gpioPwmNoPioNotice( gpioIdx, next == value );
+                    lastEncoderPosition = encoderPosition;
+                    freqGear = 0;
+                    bcdDrawFrame( frameLabel, valueText );
+                }
+            }
+        } else if ( encoderDelta != 0 ) {
             lastEncoderPosition = currentEncoderPosition;
             encoderAccumulator += accelerator.getAcceleratedDelta( encoderDelta );
             int steps = (int)encoderAccumulator;
             if ( steps != 0 ) {
                 encoderAccumulator -= steps;
-                if ( isFreq ) {
-                    float next = value * powf( 1.02f, (float)steps );
-                    if ( next < 0.01f ) {
-                        next = 0.01f;
-                    }
-                    if ( next > 62500000.0f ) {
-                        next = 62500000.0f;
-                    }
-                    gpioPwmApplyFrequency( gpioIdx, next );
-                    value = gpioPWMFrequency[ gpioIdx ]; // read back what landed
-                    gpioFormatFrequency( value, valueText, sizeof( valueText ) );
-                } else {
-                    value += 0.01f * (float)steps;
-                    if ( value < 0.0f ) {
-                        value = 0.0f;
-                    }
-                    if ( value > 1.0f ) {
-                        value = 1.0f;
-                    }
-                    setPWMDutyCycle( gpioIdx + 1, value ); // routes slow/fast itself
-                    snprintf( valueText, sizeof( valueText ), "%d%%",
-                              (int)( value * 100.0f + 0.5f ) );
+                value += 0.01f * (float)steps;
+                if ( value < 0.0f ) {
+                    value = 0.0f;
                 }
+                if ( value > 1.0f ) {
+                    value = 1.0f;
+                }
+                setPWMDutyCycle( gpioIdx + 1, value ); // routes slow/fast itself
+                snprintf( valueText, sizeof( valueText ), "%d%%",
+                          (int)( value * 100.0f + 0.5f ) );
                 bcdDrawFrame( frameLabel, valueText );
             }
         }
@@ -3491,11 +4204,16 @@ static int gpioPwmParamAdjust( int gpioIdx, bool isFreq ) {
 
 // PWM sub-editor (gpioDef idx 0-7 only - the PWM functions validate
 // gpio_pin 1-8). Stage 0: encoder toggles the pending on/off, click
-// confirms - off->on runs setupPWM() with the stored config values (it
-// delegates to slow PWM itself below 10 Hz), on->off runs stopPWM() (which
-// routes to stopSlowPWM() when gpioSlowPWMEnabled is set) and returns.
-// Confirming ON opens stage 1: a Freq/Duty picker whose entries drop into
-// the live adjust above. Hold backs out one stage.
+// confirms - off->on runs setupPWM() with the last frequency set from the
+// board and the stored duty (it delegates to slow PWM itself below 10 Hz),
+// on->off runs stopPWM() (which routes to stopSlowPWM() when
+// gpioSlowPWMEnabled is set) and returns. Confirming ON opens stage 1: a
+// Freq/Duty picker whose entries drop into the live adjust above - or, for
+// Freq with [clickwheel] pwm_freq_entry = digits, the digit entry. The
+// picker paints as a choice ("< Freq  10.0 >", gpioChoiceDrawFrame) and the
+// adjust as a big value, so it is plain which of the two the wheel is
+// doing. A number typed on the terminal while the picker is on Freq opens
+// Freq with it. Hold backs out one stage.
 static int gpioPwmEditor( int gpioIdx ) {
     encoderButtonState = IDLE;
     lastButtonEncoderState = IDLE;
@@ -3526,18 +4244,18 @@ static int gpioPwmEditor( int gpioIdx ) {
             gpioEditorFrameLabel( gpioIdx, "PWM", frameLabel,
                                   sizeof( frameLabel ) );
             bcdDrawFrame( frameLabel, pending ? "on" : "off" );
-        } else if ( cursor == 0 ) {
-            gpioEditorFrameLabel( gpioIdx, "Freq", frameLabel,
-                                  sizeof( frameLabel ) );
-            gpioFormatFrequency( gpioPWMFrequency[ gpioIdx ], valueText,
-                                 sizeof( valueText ) );
-            bcdDrawFrame( frameLabel, valueText );
         } else {
-            gpioEditorFrameLabel( gpioIdx, "Duty", frameLabel,
+            gpioEditorFrameLabel( gpioIdx, "PWM", frameLabel,
                                   sizeof( frameLabel ) );
-            snprintf( valueText, sizeof( valueText ), "%d%%",
-                      (int)( gpioPWMDutyCycle[ gpioIdx ] * 100.0f + 0.5f ) );
-            bcdDrawFrame( frameLabel, valueText );
+            if ( cursor == 0 ) {
+                gpioFormatFrequency( gpioIdx, gpioPWMFrequency[ gpioIdx ], valueText,
+                                     sizeof( valueText ) );
+            } else {
+                snprintf( valueText, sizeof( valueText ), "%d%%",
+                          (int)( gpioPWMDutyCycle[ gpioIdx ] * 100.0f + 0.5f ) );
+            }
+            gpioChoiceDrawFrame( frameLabel, cursor == 0 ? "Freq" : "Duty",
+                                 valueText );
         }
     };
     drawStage( );
@@ -3564,9 +4282,20 @@ static int gpioPwmEditor( int gpioIdx ) {
             holdArmed = true;
         }
 
+        // A number typed while the picker sits on Freq is a frequency: open
+        // Freq and let it read the line (the byte stays in the port for it).
+        // On Duty a number is just another key - "25" there must not turn
+        // into 25 Hz.
+        bool typedOpensFreq = false;
         if ( Serial.available( ) > 0 ) {
-            Serial.read( );
-            return -2;
+            int next = Serial.peek( );
+            if ( stage == 1 && cursor == 0 &&
+                 ( ( next >= '0' && next <= '9' ) || next == '.' ) ) {
+                typedOpensFreq = true;
+            } else {
+                Serial.read( );
+                return -2;
+            }
         }
 
         // Hold cancels this editor (-1 from either stage): the carousel
@@ -3581,7 +4310,8 @@ static int gpioPwmEditor( int gpioIdx ) {
             return -1;
         }
 
-        if ( ( encoderButtonState == RELEASED && lastButtonEncoderState == PRESSED ) ||
+        if ( typedOpensFreq ||
+             ( encoderButtonState == RELEASED && lastButtonEncoderState == PRESSED ) ||
              ( probeConfirmArmed && probeState == 2 ) ) {
             encoderButtonState = IDLE;
             lastButtonEncoderState = IDLE;
@@ -3590,17 +4320,33 @@ static int gpioPwmEditor( int gpioIdx ) {
             if ( stage == 0 ) {
                 if ( pending != liveOn ) {
                     if ( pending ) {
-                        // Stored config values; the same fallbacks the set
-                        // functions use when the slot carries garbage.
-                        float freq = globalState.config.gpioPwmFrequency[ gpioIdx ];
+                        // The pin's own frequency if it has had one, else the
+                        // last one confirmed on the board (10 Hz until there
+                        // is one), and the stored duty, with the fallback the
+                        // set functions use when the slot carries garbage.
+                        // setupPWM picks the generator: a partner already on
+                        // the pair's slice at another frequency is not
+                        // retuned, this pin gets a state machine.
+                        float freq = ( ( s_gpioPwmFreqSet >> gpioIdx ) & 1 )
+                                         ? gpioPWMFrequency[ gpioIdx ]
+                                         : s_gpioPwmLastFreq;
                         float duty = globalState.config.gpioPwmDutyCycle[ gpioIdx ];
-                        if ( freq < 0.01f ) {
-                            freq = 1000.0f;
-                        }
                         if ( duty < 0.0f || duty > 1.0f ) {
                             duty = 0.5f;
                         }
-                        setupPWM( gpioIdx + 1, freq, duty );
+                        const uint16_t freqSetBefore = s_gpioPwmFreqSet;
+                        if ( setupPWM( gpioIdx + 1, freq, duty ) != 0 ) {
+                            // No state machine free (setupPWM printed why).
+                            // The slice can always give it the partner's
+                            // frequency, so PWM still comes on - there - and
+                            // the panel says what happened.
+                            float theirs = gpioPwmPartnerRequest( gpioIdx );
+                            if ( theirs > 0.0f ) {
+                                setupPWM( gpioIdx + 1, theirs, duty );
+                            }
+                            gpioPwmNoPioNotice( gpioIdx, false );
+                        }
+                        s_gpioPwmFreqSet = freqSetBefore; // starting is not choosing
                     } else {
                         stopPWM( gpioIdx + 1 ); // routes to stopSlowPWM if slow
                     }
@@ -3615,7 +4361,10 @@ static int gpioPwmEditor( int gpioIdx ) {
                 }
                 stage = 1; // on: offer Freq / Duty
             } else {
-                int r = gpioPwmParamAdjust( gpioIdx, cursor == 0 );
+                int r = ( cursor == 0 &&
+                          jumperlessConfig.clickwheel.pwm_freq_entry == 1 )
+                            ? gpioPwmFreqDigits( gpioIdx )
+                            : gpioPwmParamAdjust( gpioIdx, cursor == 0 );
                 if ( r == -2 ) {
                     return -2; // serial byte propagates all the way out
                 }
@@ -3687,12 +4436,16 @@ int gpioOptionsCarousel( int gpioIdx ) {
     items[ itemCount++ ] = GPIO_ITEM_BCD;
     int cursor = 0;
 
-    // Level-triggered exits start ARMED (entry is a consumed encoder turn,
-    // nothing is in flight) and DISARM whenever a sub-editor returns - the
+    // Level-triggered exits DISARM whenever a sub-editor returns - the
     // hold/remove that cancelled the child is still a live level up here.
+    // The probe pair also STARTS disarmed and arms on the first pass that
+    // reads the button up: the probe's Remove opens this carousel from the
+    // "options?" card (Probing::handleProbeButtonActions), and that press is
+    // still down when the loop starts - armed, it closed what it had just
+    // opened. The wheel's hold starts armed: its entry is a finished click.
     bool holdExitArmed = true;
-    bool probeCancelArmed = true;
-    bool probeConfirmArmed = true;
+    bool probeCancelArmed = false;
+    bool probeConfirmArmed = false;
 
     // The BCD row shows the LIVE pins (gpioCarouselItemState reads
     // bcdReadValue()), so it must repaint when something else moves them -
@@ -4053,7 +4806,7 @@ static bool gpioSettingsPinEntry( int idx, char* led, size_t ledLen,
 
     if ( idx <= 7 && ( gpioPWMEnabled[ idx ] || gpioSlowPWMEnabled[ idx ] ) ) {
         char freqText[ 12 ];
-        gpioFormatFrequency( gpioPWMFrequency[ idx ], freqText,
+        gpioFormatFrequency( idx, gpioPWMFrequency[ idx ], freqText,
                              sizeof( freqText ) );
         snprintf( title, titleLen, "%s  PWM %s", led, freqText );
     } else if ( idx >= 8 && routableGpioFunction( idx ) == GPIO_FUNC_UART ) {

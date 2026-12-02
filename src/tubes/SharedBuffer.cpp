@@ -10,6 +10,7 @@
 #include "SharedBuffer.h"
 #include "externVars.h"  // For core_sync_acquire/release
 #include "PsramArena.h"  // PSRAM-backed allocation when available
+#include "HeapBudget.h"  // heapClaim(): the SRAM body never takes the heap below its floor
 
 // Static instance pointer (set on first call to getInstance)
 SharedBuffer* SharedBuffer::instance = nullptr;
@@ -92,6 +93,14 @@ bool SharedBuffer::ensureBuffer() {
             Serial.println("SharedBuffer: PSRAM block failed verification - using SRAM");
         }
         buffer = (char*)malloc(SHARED_BUFFER_SIZE);
+        // Behind the shared heap gate (HeapBudget.h): 24 KB is the largest
+        // single on-demand claim in the firmware, and taking it used to be
+        // able to leave less C heap than a config save needs. MicroPython's
+        // grow limit leaves this much free until the buffer exists, so the
+        // claim normally succeeds; when it doesn't, every caller already has
+        // a no-buffer path (eKilo loads rows onto the heap and saves straight
+        // to flash).
+        buffer = (char*)heapClaim(SHARED_BUFFER_SIZE);
         sharedBufferSize = SHARED_BUFFER_SIZE;
     }
 
@@ -377,4 +386,3 @@ void SharedBuffer::printStatus() const {
     
     Serial.println("============================\n");
 }
-

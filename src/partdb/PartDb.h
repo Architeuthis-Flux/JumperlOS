@@ -2,6 +2,7 @@
 #ifndef PARTDB_H
 #define PARTDB_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 //==============================================================================
@@ -320,5 +321,36 @@ void partdbInstantiate(const PartDbRecord& r, PartDefinition& out);
 // the returned key to the display layer's own registry (findDisplayDriver)
 // - this function stays partdb-pure and never sees driver descriptors.
 const char* partdbResolveDriver(const PartDefinition& p);
+
+//==============================================================================
+// Text form - what the MicroPython bindings (partdb_find, parts_scan, ...)
+// hand across the C boundary. One "key=value\n" per field; a blank line
+// separates records. A suffix on the KEY tells the reader the type
+// (jl_fields_to_dict in modules/jumperless/modjumperless.c):
+//   key=    text            key[]=   comma list of text
+//   key#=   integer         key#[]=  comma list of integers
+//   key~=   float           key~[]=  comma list of floats
+//   key+=   one more entry of a list (the key repeats)
+// A measured quantity is ALWAYS key~ - 4700 ohms must not arrive as an int
+// on the readings that happen to be whole.
+// The vocabulary is data/partdb/*.yaml's own, so a record read off the
+// board pastes back into a source file.
+//==============================================================================
+
+// Append to out[*len], never past cap. Whole-or-nothing: a write that does
+// not fit is dropped entirely (a field is never cut in half) and false
+// comes back. out stays NUL-terminated.
+bool partTextAppendf(char* out, size_t cap, size_t* len, const char* fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+// One record as fields. withVectors = also the vec_supply / icc / vec lines
+// (the OG, which cannot run them, leaves them out to fit its buffer).
+// Returns false when the record did not fit whole.
+bool partdbFormatRecord(const PartDbRecord& r, char* out, size_t cap,
+                        size_t* len, bool withVectors);
+
+// "LOGIC" ... "MODULE" (NULL out of range) and back (case-fold; -1 unknown).
+const char* partdbClassName(uint8_t partClass);
+int partdbClassByName(const char* name);
 
 #endif  // PARTDB_H

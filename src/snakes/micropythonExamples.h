@@ -18,9 +18,13 @@
 #define INCLUDE_EXCEL_LISTENER
 #define INCLUDE_FILE_IO_BASICS
 #define INCLUDE_GPIO_BASICS
+#define INCLUDE_I2C_SCAN
 #define INCLUDE_INTERACTION_DEMO
+#define INCLUDE_IV_CURVE
 #define INCLUDE_LED_BRIGHTNESS_CONTROL
 #define INCLUDE_MACHINE_PIN_BASICS
+#define INCLUDE_MEMORY_REPORT
+#define INCLUDE_NET_REPORT
 #define INCLUDE_NODE_CONNECTIONS
 #define INCLUDE_OLED_DEMO
 #define INCLUDE_OLED_LAYOUT_EDITOR
@@ -28,6 +32,7 @@
 #define INCLUDE_OLEDGUI
 #define INCLUDE_OSCILLOSCOPE
 #define INCLUDE_OUTPUT_TEST
+#define INCLUDE_PART_CHARACTERIZE
 #define INCLUDE_PIN_IRQ_BASICS
 #define INCLUDE_PIN_IRQ_FREQ_COUNTER
 #define INCLUDE_PIN_IRQ_REACTION_GAME
@@ -38,6 +43,7 @@
 #define INCLUDE_UART_BASICS
 #define INCLUDE_UART_LOOPBACK
 #define INCLUDE_USB_AUDIO_MIC
+#define INCLUDE_VOLTAGE_LOGGER
 #define INCLUDE_VOLTAGE_MONITOR
 
 // Always include the jumperless Python module wrapper
@@ -62,9 +68,13 @@
 #undef INCLUDE_EXCEL_LISTENER
 #undef INCLUDE_FILE_IO_BASICS
 #undef INCLUDE_GPIO_BASICS
+#undef INCLUDE_I2C_SCAN
 #undef INCLUDE_INTERACTION_DEMO
+#undef INCLUDE_IV_CURVE
 #undef INCLUDE_LED_BRIGHTNESS_CONTROL
 #undef INCLUDE_MACHINE_PIN_BASICS
+#undef INCLUDE_MEMORY_REPORT
+#undef INCLUDE_NET_REPORT
 #undef INCLUDE_NODE_CONNECTIONS
 #undef INCLUDE_OLED_DEMO
 #undef INCLUDE_OLED_LAYOUT_EDITOR
@@ -72,6 +82,7 @@
 #undef INCLUDE_OLEDGUI
 #undef INCLUDE_OSCILLOSCOPE
 #undef INCLUDE_OUTPUT_TEST
+#undef INCLUDE_PART_CHARACTERIZE
 #undef INCLUDE_PIN_IRQ_BASICS
 #undef INCLUDE_PIN_IRQ_FREQ_COUNTER
 #undef INCLUDE_PIN_IRQ_REACTION_GAME
@@ -82,6 +93,7 @@
 #undef INCLUDE_UART_BASICS
 #undef INCLUDE_UART_LOOPBACK
 #undef INCLUDE_USB_AUDIO_MIC
+#undef INCLUDE_VOLTAGE_LOGGER
 #undef INCLUDE_VOLTAGE_MONITOR
 #endif
 
@@ -791,6 +803,94 @@ const uint32_t GPIO_BASICS_PY_HASHES[2] = { 0xADAABAA1, 0x172C4358 };
 const int GPIO_BASICS_PY_HASH_COUNT = 2;
 #endif
 
+#ifdef INCLUDE_I2C_SCAN
+const char* I2C_SCAN_PY = R"("""
+I2C scanner - find what answers on an I2C bus sitting on two breadboard rows.
+
+Routes GPIO_1 (SDA) and GPIO_2 (SCL) to the rows you name, scans addresses
+0x08-0x77 with a software I2C master, and prints each address found with the
+part-library guesses for it.
+
+Needs wired: an I2C device with SDA on SDA_ROW, SCL on SCL_ROW, powered and
+sharing ground with the Jumperless. The bus needs pull-up resistors; most
+breakout boards have them. Without pull-ups nothing will answer.
+Changes on the board: adds connections GPIO_1 -> SDA_ROW and GPIO_2 -> SCL_ROW
+(only those that were not already there), and uses GPIO_1/GPIO_2 as
+open-drain I2C lines while it runs. On exit it sets both pins back to inputs,
+releases them, and removes exactly the bridges it added.
+Stop: it scans once and exits (or SCANS times, or forever with SCANS = 0).
+Ctrl+Q stops it at any point and still cleans up.
+"""
+
+import time
+from machine import Pin, SoftI2C
+
+SDA_ROW = 20
+SCL_ROW = 21
+FREQ = 100000       # Hz; drop to 10000 for long wires or weak pull-ups
+SCANS = 1           # 0 = rescan forever
+RESCAN_MS = 1000
+SDA_PIN = 20        # RP2350 pin behind GPIO_1
+SCL_PIN = 21        # RP2350 pin behind GPIO_2
+
+
+def guess(addr):
+    try:
+        ids = partdb_i2c(addr)
+    except (ValueError, TypeError):
+        ids = []
+    return ", ".join(ids[:4]) if ids else "?"
+
+
+def scan_once(bus):
+    found = bus.scan()
+    if not found:
+        print("No devices. Check power, ground and pull-ups.")
+        oled_print("I2C: none")
+        return
+    print("%d device(s):" % len(found))
+    for addr in found:
+        print("  0x%02X (%3d)  %s" % (addr, addr, guess(addr)))
+    oled_print("I2C " + " ".join("%02X" % a for a in found[:4]))
+
+
+def main():
+    added = []
+    pins_taken = False
+    try:
+        for gp, row in ((GPIO_1, SDA_ROW), (GPIO_2, SCL_ROW)):
+            if not is_connected(gp, row):
+                connect(gp, row)
+                added.append((gp, row))
+        time.sleep_ms(50)
+        pins_taken = True
+        bus = SoftI2C(scl=Pin(SCL_PIN), sda=Pin(SDA_PIN), freq=FREQ)
+        print("Scanning I2C: SDA row %d, SCL row %d, %d Hz" % (SDA_ROW, SCL_ROW, FREQ))
+        n = 0
+        while True:
+            scan_once(bus)
+            n += 1
+            if SCANS and n >= SCANS:
+                break
+            time.sleep_ms(RESCAN_MS)
+    finally:
+        if pins_taken:
+            Pin(SDA_PIN, Pin.IN)
+            Pin(SCL_PIN, Pin.IN)
+            gpio_release_pin(SDA_PIN)
+            gpio_release_pin(SCL_PIN)
+        for a, b in reversed(added):
+            disconnect(a, b)
+        print("Done. Removed %d bridge(s)." % len(added))
+
+
+if __name__ == "__main__":
+    main()
+)";
+const uint32_t I2C_SCAN_PY_HASHES[1] = { 0x935289EB };
+const int I2C_SCAN_PY_HASH_COUNT = 1;
+#endif
+
 #ifdef INCLUDE_INTERACTION_DEMO
 const char* INTERACTION_DEMO_PY = R"("""
 Interactive Demo - Control connections with probe, encoder, and buttons
@@ -916,6 +1016,105 @@ while True:
 )";
 const uint32_t INTERACTION_DEMO_PY_HASHES[2] = { 0xB7072318, 0x85135235 };
 const int INTERACTION_DEMO_PY_HASH_COUNT = 2;
+#endif
+
+#ifdef INCLUDE_IV_CURVE
+const char* IV_CURVE_PY = R"("""
+I-V curve tracer - sweep DAC1 across a part and print current vs voltage.
+
+!!! THIS SCRIPT DRIVES VOLTAGE. It puts DAC1 (up to V_STOP volts) on ROW_A.
+Unplug anything else from rows ROW_A..ROW_C before running it.
+
+The current is read from a known resistor in series, not from the INA:
+the INA reads about 0.76 mA per volt of bus voltage even with nothing
+flowing (see the "Measuring a part" docs page), which swamps small parts.
+
+Needs wired (three rows, one part, one resistor):
+    ROW_A: part's positive lead (anode for a diode/LED)
+    ROW_B: part's other lead AND one leg of R_SENSE
+    ROW_C: the other leg of R_SENSE
+The script routes DAC1 -> ROW_A, ROW_C -> GND, and ADC0/1/2 onto ROW_A/B/C.
+DAC1 and ADC0-ADC2 should not be in use by anything else.
+Changes on the board: drives DAC1 and adds the five bridges above (only the
+ones not already there). On exit: DAC1 goes to 0 V, exactly those bridges
+are removed, then DAC1 is put back to the setpoint it had before. The DAC
+setpoint is never saved to the config.
+Stop: the sweep ends by itself at V_STOP or I_MAX_MA. Ctrl+Q stops it early
+and still runs the cleanup.
+"""
+
+import time
+
+ROW_A = 20
+ROW_B = 21
+ROW_C = 22
+R_SENSE = 1000.0    # ohms between ROW_B and ROW_C; measure it if you can
+V_START = 0.0
+V_STOP = 5.0        # DAC1 volts at the end of the sweep (max 8)
+V_STEP = 0.1
+SETTLE_MS = 30      # wait after each step before reading
+I_MAX_MA = 10.0     # stop when the part draws this much (protects LEDs)
+PLOT = True         # also draw the curve on the OLED if one is there
+
+
+def read3():
+    return adc_get(0), adc_get(1), adc_get(2)
+
+
+def main():
+    old_dac = dac_get(DAC1)
+    added = []
+    w = h = 0
+    try:
+        for a, b in ((DAC1, ROW_A), (ROW_C, GND), (ADC0, ROW_A),
+                     (ADC1, ROW_B), (ADC2, ROW_C)):
+            if not is_connected(a, b):
+                connect(a, b)
+                added.append((a, b))
+        dac_set(DAC1, 0.0, False)
+        time.sleep_ms(100)
+        # zero-current offset between the two resistor-side ADCs
+        _, b0, c0 = read3()
+        offset = b0 - c0
+
+        if PLOT:
+            w, h = oled_get_framebuffer_size()[:2]
+            if w:
+                oled_clear(False)
+
+        print("DRIVING DAC1 %.2f..%.2f V into row %d" % (V_START, V_STOP, ROW_A))
+        print("%8s %8s %10s" % ("DAC V", "part V", "I mA"))
+        steps = int((V_STOP - V_START) / V_STEP + 0.5) + 1
+        for k in range(steps):
+            vset = V_START + k * V_STEP
+            dac_set(DAC1, vset, False)
+            time.sleep_ms(SETTLE_MS)
+            a, b, c = read3()
+            v_part = a - b
+            i_ma = (b - c - offset) / R_SENSE * 1000.0
+            print("%8.2f %8.3f %10.4f" % (vset, v_part, i_ma))
+            if w:
+                x = int(v_part / V_STOP * (w - 1))
+                y = (h - 1) - int(i_ma / I_MAX_MA * (h - 1))
+                if 0 <= x < w and 0 <= y < h:
+                    oled_set_pixel(x, y, 1)
+                    oled_show()
+            if i_ma >= I_MAX_MA:
+                print("Reached I_MAX_MA, stopping the sweep.")
+                break
+    finally:
+        dac_set(DAC1, 0.0, False)
+        for a, b in reversed(added):
+            disconnect(a, b)
+        dac_set(DAC1, old_dac, False)
+        print("DAC1 back to %.2f V, %d bridge(s) removed." % (old_dac, len(added)))
+
+
+if __name__ == "__main__":
+    main()
+)";
+const uint32_t IV_CURVE_PY_HASHES[1] = { 0x6E471B10 };
+const int IV_CURVE_PY_HASH_COUNT = 1;
 #endif
 
 #ifdef INCLUDE_LED_BRIGHTNESS_CONTROL
@@ -1097,6 +1296,196 @@ print("\nDone! Try pin_irq_reaction_game.py next.")
 )===";
 const uint32_t MACHINE_PIN_BASICS_PY_HASHES[2] = { 0x5F1BD55C, 0x01D476DE };
 const int MACHINE_PIN_BASICS_PY_HASH_COUNT = 2;
+#endif
+
+#ifdef INCLUDE_MEMORY_REPORT
+const char* MEMORY_REPORT_PY = R"===("""
+Memory report - what MicroPython's RAM and the flash filesystem look like now.
+
+Prints a compact table: GC heap used/free, the firmware's own account of the
+heap (mem_report(): how far it can still grow, what else holds RAM, and the
+[micropython] config keys), how many globals are defined, filesystem
+used/free, and the biggest files under /python_scripts.
+
+Needs wired: nothing.
+Changes on the board: nothing (reads only). It runs one gc.collect() first so
+the numbers mean "live data", not "garbage not swept yet".
+Stop: it runs once and exits. Ctrl+Q stops it early.
+"""
+
+import gc
+import os
+import time
+import micropython
+
+SCAN_DIR = "/python_scripts"
+TOP_N = 8          # how many of the biggest files to list
+MAX_DEPTH = 4      # how deep to walk below SCAN_DIR
+COLLECT_FIRST = True
+
+
+def kb(n):
+    return "%7.1f KB" % (n / 1024)
+
+
+def walk(path, depth, top):
+    # top is a short list of (size, path), largest first, never longer than TOP_N
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for name in names:
+        full = path.rstrip("/") + "/" + name
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        if st[0] & 0x4000:
+            if depth < MAX_DEPTH:
+                walk(full, depth + 1, top)
+            continue
+        size = st[6]
+        if len(top) < TOP_N or size > top[-1][0]:
+            top.append((size, full))
+            top.sort(reverse=True)
+            if len(top) > TOP_N:
+                top.pop()
+        time.sleep_ms(0)  # let Ctrl+Q through on big trees
+
+
+def main():
+    if COLLECT_FIRST:
+        gc.collect()
+    used = gc.mem_alloc()
+    free = gc.mem_free()
+    total = used + free
+
+    print("=" * 44)
+    print(" MicroPython memory")
+    print("=" * 44)
+    print(" heap used   %s  (%d%%)" % (kb(used), used * 100 // total))
+    print(" heap free   %s" % kb(free))
+    print(" heap total  %s" % kb(total))
+    print(" globals     %7d names" % len(globals()))
+    print()
+    try:
+        mem_report()             # the firmware's view: growth room, C heap, config
+    except NameError:            # older firmware
+        micropython.mem_info()
+
+    print()
+    print("=" * 44)
+    print(" Filesystem /")
+    print("=" * 44)
+    try:
+        s = os.statvfs("/")
+        fs_total = s[1] * s[2]
+        fs_free = s[0] * s[3]
+        print(" used        %s" % kb(fs_total - fs_free))
+        print(" free        %s" % kb(fs_free))
+        print(" total       %s" % kb(fs_total))
+    except OSError as e:
+        print(" statvfs failed:", e)
+
+    print()
+    print(" Biggest files under %s:" % SCAN_DIR)
+    top = []
+    walk(SCAN_DIR, 0, top)
+    if not top:
+        print("   (none found)")
+    for size, path in top:
+        print(" %s  %s" % (kb(size), path))
+    print("=" * 44)
+
+
+if __name__ == "__main__":
+    main()
+)===";
+const uint32_t MEMORY_REPORT_PY_HASHES[1] = { 0xDE17E34F };
+const int MEMORY_REPORT_PY_HASH_COUNT = 1;
+#endif
+
+#ifdef INCLUDE_NET_REPORT
+const char* NET_REPORT_PY = R"("""
+Net report - a readable table of every net that is connected right now.
+
+For each net: number, name, colour, the nodes in it, and the voltage and
+current the background net scan has already measured (if it is on).
+
+Needs wired: nothing. It reports whatever you have connected.
+Changes on the board: nothing (reads only). It does not turn the net scan
+on; if the voltage column shows "-", turn it on with the 'i' command or
+[display] net_currents in the config, then run this again.
+Stop: it runs once and exits. Set REPEAT_MS to refresh it in a loop; Ctrl+Q
+stops that.
+"""
+
+import time
+
+REPEAT_MS = 0         # 0 = print once; e.g. 2000 = reprint every 2 s
+SHOW_EMPTY = False    # also list nets that have no nodes
+NODE_WIDTH = 40       # wrap the node list past this many characters
+
+
+def fmt_scan(n):
+    info = get_net_current(n)
+    if not info:
+        return "     -", "      -"
+    v = info.get("voltage")
+    i = info.get("current_mA")
+    vs = "%6.2f" % v if v is not None else "     -"
+    is_ = "%7.2f" % i if i is not None else "      -"
+    return vs, is_
+
+
+def report():
+    count = get_num_nets()
+    print("%-3s %-12s %-8s %6s %7s  %s" % ("net", "name", "colour", "V", "mA", "nodes"))
+    print("-" * 78)
+    shown = 0
+    for n in range(count):
+        info = get_net_info(n)
+        if info is None:
+            continue
+        nodes = info.get("nodes") or ""
+        if not nodes and not SHOW_EMPTY:
+            continue
+        vs, is_ = fmt_scan(n)
+        name = str(info.get("name") or "")[:12]
+        colour = str(info.get("color_name") or "")[:8]
+        first = True
+        # print the node list in chunks so long nets stay readable
+        while first or nodes:
+            chunk = nodes[:NODE_WIDTH]
+            cut = chunk.rfind(",")
+            if len(nodes) > NODE_WIDTH and cut > 0:
+                chunk = nodes[:cut + 1]
+            nodes = nodes[len(chunk):].lstrip()
+            if first:
+                print("%-3d %-12s %-8s %s %s  %s" % (n, name, colour, vs, is_, chunk))
+                first = False
+            else:
+                print("%41s %s" % ("", chunk))
+        shown += 1
+        time.sleep_ms(0)
+    print("-" * 78)
+    print("%d nets shown, %d bridges" % (shown, get_num_bridges()))
+
+
+def main():
+    while True:
+        report()
+        if REPEAT_MS <= 0:
+            break
+        time.sleep_ms(REPEAT_MS)
+        print()
+
+
+if __name__ == "__main__":
+    main()
+)";
+const uint32_t NET_REPORT_PY_HASHES[1] = { 0xA4A28CE7 };
+const int NET_REPORT_PY_HASH_COUNT = 1;
 #endif
 
 #ifdef INCLUDE_NODE_CONNECTIONS
@@ -1879,6 +2268,7 @@ class OscopeState:
         # Connection state
         self.connected_node = 11     # Default connection (row 11)
         self.last_node = None        # Track connection changes
+        self.added = False           # True when this script made the ADC0 connection
         
         # Sample buffer
         self.samples = [0.0] * PLOT_WIDTH
@@ -1899,7 +2289,11 @@ state = OscopeState()
 def init_connections():
     """Initialize ADC connection to default node."""
     print(f"Connecting ADC0 to node {state.connected_node}")
-    connect(ADC0, state.connected_node)
+    # Remember whether the connection was there already, so exiting removes
+    # only what this script added.
+    state.added = not is_connected(ADC0, state.connected_node)
+    if state.added:
+        connect(ADC0, state.connected_node)
 
 def voltage_to_pixel(voltage):
     """Convert voltage to Y pixel coordinate (inverted for display).
@@ -2235,14 +2629,16 @@ def handle_probe_touch():
         pad_num = int(pad)
         if 1 <= pad_num <= 60:
             # Disconnect from old node and connect to new
-            if state.last_node is not None:
+            if state.last_node is not None and state.added:
                 disconnect(ADC0, state.last_node)
                 print(f"\nProbe touched: Row {pad_num} (disconnected from row {state.last_node})")
             else:
                 print(f"\nProbe touched: Row {pad_num}")
             
             state.connected_node = pad_num
-            connect(ADC0, state.connected_node)
+            state.added = not is_connected(ADC0, state.connected_node)
+            if state.added:
+                connect(ADC0, state.connected_node)
             state.last_node = state.connected_node
             
             print(f"ADC0 -> Row {state.connected_node} (measuring voltage)")
@@ -2534,7 +2930,10 @@ def main():
             time.sleep_us(10)
     
     finally:
-        # Cleanup 
+        # Cleanup: take ADC0 off the row again if this script put it there
+        if state.added and state.last_node is not None:
+            disconnect(ADC0, state.last_node)
+            state.added = False
         oled_clear()
         oled_print("Oscilloscope\nExited", 1)
         print("\n\nCleanup complete")
@@ -2545,8 +2944,8 @@ def main():
 
 if __name__ == "__main__":
     main())===";
-const uint32_t OSCILLOSCOPE_PY_HASHES[2] = { 0xE27BC796, 0xD2CABB55 };
-const int OSCILLOSCOPE_PY_HASH_COUNT = 2;
+const uint32_t OSCILLOSCOPE_PY_HASHES[3] = { 0x7CF1A5BB, 0xE27BC796, 0xD2CABB55 };
+const int OSCILLOSCOPE_PY_HASH_COUNT = 3;
 #endif
 
 #ifdef INCLUDE_OUTPUT_TEST
@@ -2632,6 +3031,299 @@ freq = (50 / (fastConnectTime)) * 1000
 print(f"Frequency = {freq} kHz"))";
 const uint32_t OUTPUT_TEST_PY_HASHES[2] = { 0xA3804673, 0xE0324632 };
 const int OUTPUT_TEST_PY_HASH_COUNT = 2;
+#endif
+
+#ifdef INCLUDE_PART_CHARACTERIZE
+const char* PART_CHARACTERIZE_PY = R"===("""
+Characterize a chip and write a part library record for it
+
+Plug a chip the part library doesn't know across the middle of the board,
+fill in the block below from its datasheet, and run this. It reads the
+chip's protection diodes (unpowered), then powers it and steps the inputs
+you listed through every combination while it reads the outputs, and
+writes what it saw to /partdb/<ID>.yaml in the same format the built in
+library is written in.
+
+That file is what goes in the firmware. Send it in (docs.jumperless.org,
+Parts, "Adding a Part to the Database") and it gets checked and added.
+
+Nothing else should be wired to the chip's rows. The chip gets powered
+through the current sense, at 5V and then at 3.3V.
+
+V5 only.
+"""
+
+# ---- from the datasheet ----------------------------------------------------
+
+ID = "7486"                 # what it's called, up to 15 letters/numbers/_/-
+DESC = "Quad 2-input XOR gate"
+PART_CLASS = "LOGIC"        # LOGIC ANALOG DISCRETE TRANSISTOR DISPLAY MODULE
+SUBCLASS = "s7400"          # LOGIC: s7400 s4000 other   ANALOG: opamp clock audio power other
+PACKAGE = "dip14"
+ALIASES = ["74HC86", "74LS86"]   # other names for the same pinout, or []
+
+# every pin, pin 1 first. The supply pins have to be called VCC (or VDD, V+)
+# and GND (or VSS, V-) so it knows where to feed it
+PINS = ["1A", "1B", "1Y", "2A", "2B", "2Y", "GND",
+        "3Y", "3A", "3B", "4Y", "4A", "4B", "VCC"]
+
+INPUTS = [1, 2, 4, 5, 9, 10]    # pin numbers to drive, 7 at most (one GPIO each)
+OUTPUTS = [3, 6, 8]             # pin numbers to read
+
+# None tries every combination of INPUTS. For a part with a clock or a
+# latch, list the steps yourself, in order, as {pin: level} (a pin you
+# leave out of a step keeps its last level, the first step sets them all):
+# STEPS = [{13: 0, 10: 0, 11: 0, 12: 0, 14: 0}, {12: 1}, {12: 0, 10: 1}]
+STEPS = None
+
+# ---- where it is -----------------------------------------------------------
+
+PIN1_ROW = 35               # the row pin 1 is in (top half = chip turned around)
+
+AUTHOR = ""                 # your name, it goes in the file's source line
+
+# ---------------------------------------------------------------------------
+
+GND_NAMES = ("GND", "VSS", "V-", "AGND", "VSSA")
+VCC_NAMES = ("VCC", "VDD", "V+", "VIN", "5V", "3V3", "VS", "VDDA")
+
+
+def chip_geometry(pin1_row, n_pins):
+    """(base_row, width, rotated) for a DIP whose pin 1 is in pin1_row."""
+    width = n_pins // 2
+    if pin1_row >= 31:
+        return pin1_row, width, False
+    return pin1_row + 30 - (width - 1), width, True
+
+
+def pin_row(base_row, n_pins, rotated, pin):
+    """The row a pin is in (the firmware's own geometry, partsChipPinRow)."""
+    half = n_pins // 2
+    pos = ((pin - 1 + half) % n_pins) + 1 if rotated else pin
+    if pos <= half:
+        return base_row + (pos - 1)
+    return (base_row - 30) + (n_pins - pos)
+
+
+def rail_pins(pins):
+    """(gnd_pin, vcc_pin), 1-based, from the pin names. None if not named."""
+    gnd = vcc = None
+    for i, name in enumerate(pins):
+        up = name.upper()
+        if up in GND_NAMES and gnd is None:
+            gnd = i + 1
+        if up in VCC_NAMES and vcc is None:
+            vcc = i + 1
+    return gnd, vcc
+
+
+def gray_steps(n_inputs):
+    """Every input combination, one input changing per step."""
+    return [i ^ (i >> 1) for i in range(1 << n_inputs)]
+
+
+def explicit_steps(in_pins, steps):
+    """[{pin: level}, ...] -> step ints (bit i = the level on in_pins[i])."""
+    cur = {}
+    out = []
+    for k, st in enumerate(steps):
+        for pin in st:
+            if pin not in in_pins:
+                raise ValueError("step %d drives pin %d, which isn't in INPUTS" % (k, pin))
+        cur.update(st)
+        if k == 0 and len(cur) != len(in_pins):
+            raise ValueError("the first step has to set every pin in INPUTS")
+        out.append(sum((cur[p] & 1) << i for i, p in enumerate(in_pins)))
+    return out
+
+
+def fp_in_pin_order(fp, rotated):
+    """part_fingerprint reads round the chip from base_row. Turned around,
+    pin 1 is half way along that string."""
+    if not rotated:
+        return fp
+    half = len(fp) // 2
+    return fp[half:] + fp[:half]
+
+
+def vec_lines(in_pins, out_pins, steps, outputs, undefined):
+    """The vec: lines for a run. An input is written when it changes, an
+    output when it read a clean level."""
+    lines = []
+    for s, bits in enumerate(steps):
+        ins = []
+        for i, pin in enumerate(in_pins):
+            lvl = (bits >> i) & 1
+            if s == 0 or lvl != ((steps[s - 1] >> i) & 1):
+                ins.append("%d=%d" % (pin, lvl))
+        outs = []
+        for o, pin in enumerate(out_pins):
+            if (undefined[s] >> o) & 1:
+                continue
+            outs.append("%d=%d" % (pin, (outputs[s] >> o) & 1))
+        lines.append((" ".join(ins) + " -> " + " ".join(outs)).strip())
+    return lines
+
+
+def record_text(cfg, fingerprint, vec, vec_supply, notes):
+    """The whole file, as text. cfg is a dict of the settings above."""
+    out = []
+    author = cfg.get("author") or "a Jumperless user"
+    out.append("# source: measured on a Jumperless V5 by %s with part_characterize.py;" % author)
+    out.append("#         pin names from the datasheet")
+    for n in notes:
+        out.append("# " + n)
+    out.append("")
+    out.append("class: " + cfg["part_class"])
+    out.append("subclass: " + cfg["subclass"])
+    out.append("")
+    out.append("- id: " + cfg["id"])
+    out.append("  desc: " + cfg["desc"])
+    out.append("  package: " + cfg["package"])
+    if cfg.get("aliases"):
+        out.append("  aliases: [" + ", ".join(cfg["aliases"]) + "]")
+    # the library expects a DIP's supply on the corners (GND on the last pin
+    # of the first side, VCC on the last pin). A chip that has it somewhere
+    # else (the 7490) has to say so, or the record is refused
+    n = len(cfg["pins"])
+    gnd_pin, vcc_pin = rail_pins(cfg["pins"])
+    if gnd_pin and vcc_pin and (gnd_pin, vcc_pin) != (n // 2, n):
+        out.append("  power: %s@%d %s@%d" % (cfg["pins"][vcc_pin - 1], vcc_pin,
+                                            cfg["pins"][gnd_pin - 1], gnd_pin))
+    out.append("  pins: [" + ", ".join(cfg["pins"]) + "]")
+    if fingerprint:
+        out.append("  fingerprint: " + fingerprint)
+    if vec:
+        out.append("  vec_supply: " + vec_supply)
+        for line in vec:
+            out.append("  vec: " + line)
+    return "\n".join(out) + "\n"
+
+
+def token(line, key):
+    """value of key=... in one of the firmware's space separated lines"""
+    for t in line.split():
+        if t.startswith(key + "="):
+            return t[len(key) + 1:]
+    return ""
+
+
+def characterize(cfg):
+    """Measure the chip described by cfg and return the record text."""
+    pins = cfg["pins"]
+    n = len(pins)
+    if not cfg["package"].startswith("dip") or int(cfg["package"][3:]) != n:
+        raise ValueError("PINS has %d names, PACKAGE says %s" % (n, cfg["package"]))
+    gnd_pin, vcc_pin = rail_pins(pins)
+    if gnd_pin is None or vcc_pin is None:
+        raise ValueError("PINS needs a GND and a VCC so it knows where to power it")
+    base, width, rotated = chip_geometry(cfg["pin1_row"], n)
+    gnd_row = pin_row(base, n, rotated, gnd_pin)
+    vcc_row = pin_row(base, n, rotated, vcc_pin)
+    notes = []
+    print("%s: pin 1 on row %d, GND on row %d, VCC on row %d%s"
+          % (cfg["id"], cfg["pin1_row"], gnd_row, vcc_row,
+             " (turned around)" if rotated else ""))
+
+    known = partdb_find(cfg["id"])
+    if known is not None:
+        print("the library already has %s (%s), writing the file anyway"
+              % (known["id"], known["desc"]))
+
+    print("reading the protection diodes...")
+    fp_line = part_fingerprint(base, width, gnd_row, vcc_row)
+    fingerprint = ""
+    if token(fp_line, "status") == "0":
+        fingerprint = fp_in_pin_order(token(fp_line, "fp"), rotated)
+        if "x" in fingerprint:
+            # a pin it couldn't probe is "don't care" in a record
+            fingerprint = fingerprint.replace("x", "?")
+        print("  fingerprint " + fingerprint)
+    else:
+        print("  no fingerprint (" + fp_line + ")")
+        notes.append("no fingerprint: " + fp_line)
+
+    in_pins = cfg.get("inputs") or []
+    out_pins = cfg.get("outputs") or []
+    vec = []
+    vec_supply = "either"
+    if out_pins:
+        if cfg.get("steps"):
+            steps = explicit_steps(in_pins, cfg["steps"])
+        else:
+            steps = gray_steps(len(in_pins))
+        if len(steps) > 64:
+            raise ValueError("%d steps, the most one run takes is 64" % len(steps))
+        runs = {}
+        for supply in (5, 3.3):
+            print("powering it at %sV, %d steps..." % (supply, len(steps)))
+            r = part_run_vectors(base, width, gnd_row, vcc_row, in_pins,
+                                 out_pins, steps, supply, rotated)
+            if r["status"] != 0:
+                print("  didn't run (status %d, the reason is on the main serial port)"
+                      % r["status"])
+                continue
+            if any(r["undefined"]):
+                print("  some outputs sat between a high and a low")
+            runs[supply] = r
+            notes.append("icc %.1f mA at %sV" % (r["icc_mA"], supply))
+
+        def clean(r):
+            return r is not None and not any(r["undefined"])
+
+        r5, r3 = runs.get(5), runs.get(3.3)
+        pick = None
+        if clean(r5) and clean(r3) and r5["outputs"] == r3["outputs"]:
+            vec_supply, pick = "either", r5
+        elif clean(r5) and clean(r3):
+            # they disagree: a chip with clamps to its supply (B or V in the
+            # fingerprint) is CMOS and can't hear 3.3V inputs at 5V
+            cmos = "B" in fingerprint or "V" in fingerprint
+            vec_supply, pick = ("3v3", r3) if cmos else ("5v", r5)
+            notes.append("the 5V and 3.3V runs disagreed, kept the %s one" % vec_supply)
+        elif clean(r3):
+            vec_supply, pick = "3v3", r3
+        elif clean(r5):
+            vec_supply, pick = "5v", r5
+        elif r5 is not None or r3 is not None:
+            vec_supply, pick = ("5v", r5) if r5 is not None else ("3v3", r3)
+            notes.append("outputs that read between levels are left out of their step")
+        if pick is None:
+            print("no vectors: neither run finished")
+            notes.append("no vectors: neither supply run finished")
+        else:
+            vec = vec_lines(in_pins, out_pins, steps, pick["outputs"], pick["undefined"])
+            if len(set(pick["outputs"])) == 1:
+                print("  the outputs never changed, check INPUTS and OUTPUTS")
+                notes.append("the outputs never changed across the steps")
+    return record_text(cfg, fingerprint, vec, vec_supply, notes)
+
+
+def main():
+    cfg = {
+        "id": ID, "desc": DESC, "part_class": PART_CLASS, "subclass": SUBCLASS,
+        "package": PACKAGE, "aliases": ALIASES, "pins": PINS, "inputs": INPUTS,
+        "outputs": OUTPUTS, "steps": STEPS, "pin1_row": PIN1_ROW, "author": AUTHOR,
+    }
+    text = characterize(cfg)
+    path = "/partdb/" + ID + ".yaml"
+    try:
+        import os
+        os.mkdir("/partdb")
+    except (OSError, AttributeError):
+        pass   # it's already there
+    with open(path, "w") as f:
+        f.write(text)
+    print()
+    print(text)
+    print("saved to " + path)
+
+
+if __name__ == "__main__":
+    main()
+)===";
+const uint32_t PART_CHARACTERIZE_PY_HASHES[2] = { 0xDACE7511, 0xF594D398 };
+const int PART_CHARACTERIZE_PY_HASH_COUNT = 2;
 #endif
 
 #ifdef INCLUDE_PIN_IRQ_BASICS
@@ -3779,6 +4471,98 @@ const uint32_t USB_AUDIO_MIC_PY_HASHES[1] = { 0xE0B26F2E };
 const int USB_AUDIO_MIC_PY_HASH_COUNT = 1;
 #endif
 
+#ifdef INCLUDE_VOLTAGE_LOGGER
+const char* VOLTAGE_LOGGER_PY = R"("""
+Voltage logger - log one ADC channel to a CSV file, then print min/max/mean.
+
+Each line of the CSV is "elapsed_ms,volts". The file goes in
+/python_scripts/logs/ (created if missing) and is overwritten each run.
+
+Needs wired: the ADC channel you pick must already be connected to what you
+want to measure, OR set CONNECT_ROW to a row number and the script connects
+the ADC to that row for the run.
+Changes on the board: writes the log file. With CONNECT_ROW = None (the
+default) it adds no connections and drives nothing. With CONNECT_ROW set it
+adds that one bridge (only if it was not already there) and removes exactly
+that bridge when it stops.
+Stop: it stops by itself after SAMPLES readings; with SAMPLES = 0 it runs
+until you press Ctrl+Q. Either way the file is closed and the summary printed.
+"""
+
+import os
+import time
+
+ADC_CHANNEL = 0        # 0-3: +-8 V, 4: 0-5 V
+CONNECT_ROW = None     # e.g. 20 to connect the ADC to row 20 for this run
+SAMPLES = 200          # 0 = until Ctrl+Q
+INTERVAL_MS = 50       # time between samples
+LOG_DIR = "/python_scripts/logs"
+LOG_NAME = "voltage_log.csv"
+FLUSH_EVERY = 20       # flush to flash every N samples (power-loss safety)
+PRINT_EVERY = 10       # echo every Nth sample to the terminal; 0 = never
+
+
+def main():
+    adc_nodes = (ADC0, ADC1, ADC2, ADC3, ADC4)
+    added = None
+    f = None
+    n = 0
+    vmin = vmax = total = 0.0
+    path = LOG_DIR + "/" + LOG_NAME
+    try:
+        if CONNECT_ROW is not None:
+            adc = adc_nodes[ADC_CHANNEL]
+            if not is_connected(adc, CONNECT_ROW):
+                connect(adc, CONNECT_ROW)
+                added = (adc, CONNECT_ROW)
+                time.sleep_ms(50)
+        try:
+            os.mkdir(LOG_DIR)
+        except OSError:
+            pass  # already there
+        try:
+            f = open(path, "w")
+        except OSError as e:
+            print("Can't open %s (%s). Is the drive mounted on a computer?" % (path, e))
+            return
+        f.write("elapsed_ms,volts\n")
+        print("Logging ADC%d to %s every %d ms%s" % (
+            ADC_CHANNEL, path, INTERVAL_MS,
+            "" if SAMPLES else " - Ctrl+Q to stop"))
+        t0 = time.ticks_ms()
+        while SAMPLES == 0 or n < SAMPLES:
+            v = adc_get(ADC_CHANNEL)
+            t = time.ticks_diff(time.ticks_ms(), t0)
+            f.write("%d,%.4f\n" % (t, v))
+            if n == 0:
+                vmin = vmax = v
+            vmin = min(vmin, v)
+            vmax = max(vmax, v)
+            total += v
+            n += 1
+            if FLUSH_EVERY and n % FLUSH_EVERY == 0:
+                f.flush()
+            if PRINT_EVERY and n % PRINT_EVERY == 0:
+                print("%8d ms  %8.4f V" % (t, v))
+            time.sleep_ms(INTERVAL_MS)
+    finally:
+        if f is not None:
+            f.close()
+        if added is not None:
+            disconnect(added[0], added[1])
+        if n:
+            print("%d samples  min %.4f V  max %.4f V  mean %.4f V" % (
+                n, vmin, vmax, total / n))
+            print("Saved", path)
+
+
+if __name__ == "__main__":
+    main()
+)";
+const uint32_t VOLTAGE_LOGGER_PY_HASHES[1] = { 0xBA4FF23C };
+const int VOLTAGE_LOGGER_PY_HASH_COUNT = 1;
+#endif
+
 #ifdef INCLUDE_VOLTAGE_MONITOR
 const char* VOLTAGE_MONITOR_PY = R"("""
 Voltage Monitor Demo
@@ -3950,6 +4734,22 @@ get_wavegen_wave = _native.get_wavegen_wave
 get_wavegen_amplitude = _native.get_wavegen_amplitude
 get_wavegen_offset = _native.get_wavegen_offset
 
+# ============================================================================
+# USB Audio Functions
+# ============================================================================
+usb_audio_setup = _native.usb_audio_setup
+audio_setup = _native.audio_setup
+usb_audio_enable = _native.usb_audio_enable
+usb_audio_disable = _native.usb_audio_disable
+usb_audio_teardown = _native.usb_audio_teardown
+usb_audio_is_enabled = _native.usb_audio_is_enabled
+usb_audio_active = _native.usb_audio_active
+usb_audio_status = _native.usb_audio_status
+audio_status = _native.audio_status
+usb_audio_set_range = _native.usb_audio_set_range
+usb_audio_set_rate = _native.usb_audio_set_rate
+usb_audio_save = _native.usb_audio_save
+
 # Waveform constants
 SINE = _native.SINE
 TRIANGLE = _native.TRIANGLE
@@ -3970,6 +4770,17 @@ nodes_clear = _native.nodes_clear
 is_connected = _native.is_connected
 nodes_save = _native.nodes_save
 nodes_has_changes = _native.nodes_has_changes
+nodes_discard = _native.nodes_discard
+
+# Undo / Redo / History
+undo = _native.undo
+redo = _native.redo
+history_position = _native.history_position
+history_size = _native.history_size
+history_label = _native.history_label
+history_jump = _native.history_jump
+history_snapshot = _native.history_snapshot
+history_snapshot_count = _native.history_snapshot_count
 
 # ============================================================================
 # Net Information Functions
@@ -3988,7 +4799,6 @@ get_net_info = _native.get_net_info
 
 # Net Info Aliases
 net_name = _native.net_name
-net_color = _native.net_color
 net_info = _native.net_info
 get_all_nets = _native.get_all_nets
 
@@ -4026,13 +4836,42 @@ place_part = _native.place_part
 remove_part = _native.remove_part
 list_parts = _native.list_parts
 guide_progress = _native.guide_progress
+remove_part_pin = _native.remove_part_pin
+parts_clear = _native.parts_clear
+
+# Part library
+partdb_list = _native.partdb_list
+partdb_find = _native.partdb_find
+partdb_i2c = _native.partdb_i2c
+partdb_place = _native.partdb_place
+
+# Parts tester (V5 only)
+parts_scan = _native.parts_scan
+part_test = _native.part_test
+part_measure = _native.part_measure
 part_identify = _native.part_identify
+part_resistance = _native.part_resistance
+part_capacitance = _native.part_capacitance
+part_iv = _native.part_iv
+part_identify_chip = _native.part_identify_chip
+part_fingerprint = _native.part_fingerprint
+part_vectors = _native.part_vectors
+part_run_vectors = _native.part_run_vectors
 
 # ============================================================================
 # Context Control
 # ============================================================================
 context_toggle = _native.context_toggle
 context_get = _native.context_get
+
+# ============================================================================
+# Background Callback and State Snapshot
+# ============================================================================
+bg_start = _native.bg_start
+bg_stop = _native.bg_stop
+bg_active = _native.bg_active
+get_state = _native.get_state
+set_state = _native.set_state
 
 # ============================================================================
 # OLED Display Functions
@@ -4113,6 +4952,7 @@ button_check = _native.button_check
 get_switch_position = _native.get_switch_position
 set_switch_position = _native.set_switch_position
 check_switch_position = _native.check_switch_position
+probe_autoconnect = _native.probe_autoconnect
 
 # Probe Switch Constants
 SWITCH_MEASURE = _native.SWITCH_MEASURE
@@ -4353,9 +5193,7 @@ GND_1_PAD = _native.GND_1_PAD
 NANO_GND_0 = _native.NANO_GND_0
 GND_0_PAD = _native.GND_0_PAD
 NANO_3V3 = _native.NANO_3V3
-VIN_3V3_PAD = _native.NANO_3V3
 NANO_5V = _native.NANO_5V
-VIN_5V_PAD = _native.NANO_5V
 
 # Nano digital pin pad constants
 D0_PAD = _native.D0_PAD
@@ -4448,6 +5286,14 @@ fs_cwd = _native.fs_cwd
 # JFS Filesystem Module
 # ============================================================================
 jfs = _native.jfs
+
+# ============================================================================
+# Fake GPIO
+# ============================================================================
+FakeGpioPin = _native.FakeGpioPin
+FakeGpioDisconnect = _native.FakeGpioDisconnect
+FAKE_GPIO_INPUT = _native.FAKE_GPIO_INPUT
+FAKE_GPIO_OUTPUT = _native.FAKE_GPIO_OUTPUT
 
 
 # ============================================================================
@@ -4737,15 +5583,24 @@ __all__ = [
     'set_wavegen_amplitude', 'set_wavegen_offset', 'start_wavegen', 'stop_wavegen',
     'get_wavegen_output', 'get_wavegen_freq', 'get_wavegen_wave',
     'get_wavegen_amplitude', 'get_wavegen_offset',
+
+    # USB Audio Functions
+    'usb_audio_setup', 'audio_setup', 'usb_audio_enable', 'usb_audio_disable', 'usb_audio_teardown',
+    'usb_audio_is_enabled', 'usb_audio_active', 'usb_audio_status', 'audio_status',
+    'usb_audio_set_range', 'usb_audio_set_rate', 'usb_audio_save',
     
     # Node Connection Functions
     'node', 'connect', 'disconnect', 'fast_connect', 'fast_disconnect', 'nodes_clear', 'is_connected',
     'nodes_save', 'nodes_discard', 'nodes_has_changes',
+
+    # Undo / Redo / History
+    'undo', 'redo', 'history_position', 'history_size', 'history_label',
+    'history_jump', 'history_snapshot', 'history_snapshot_count',
     
     # Net Information Functions
     'get_net_name', 'set_net_name', 'get_net_color', 'get_net_color_name', 'set_net_color', 'set_net_color_hsv',
     'get_num_nets', 'get_num_bridges', 'get_net_nodes', 'get_bridge', 'get_net_info', 'get_all_nets',
-    'net_name', 'net_color', 'net_info',
+    'net_name', 'net_info',
     
     # Path Query Functions
     'get_num_paths', 'get_path_info', 'get_all_paths', 'get_path_between',
@@ -4759,10 +5614,17 @@ __all__ = [
 
     # Projects and Parts (guided placement)
     'load_project', 'place_part', 'remove_part', 'list_parts', 'guide_progress',
-    'part_identify',
+    'remove_part_pin', 'parts_clear',
+    'partdb_list', 'partdb_find', 'partdb_i2c', 'partdb_place',
+    'parts_scan', 'part_test', 'part_measure', 'part_identify', 'part_resistance',
+    'part_capacitance', 'part_iv', 'part_identify_chip', 'part_fingerprint',
+    'part_vectors', 'part_run_vectors',
     
     # Context Control
     'context_toggle', 'context_get',
+
+    # Background Callback and State Snapshot
+    'bg_start', 'bg_stop', 'bg_active', 'get_state', 'set_state',
     
     # OLED Functions
     'oled_print', 'oled_clear', 'oled_show', 'oled_connect', 'oled_disconnect',
@@ -4785,6 +5647,7 @@ __all__ = [
     
     # Probe Switch Functions
     'get_switch_position', 'set_switch_position', 'check_switch_position',
+    'probe_autoconnect',
     
     # Overlay Functions
     'overlay_set', 'overlay_clear', 'overlay_clear_all', 'overlay_set_pixel',
@@ -4868,7 +5731,7 @@ __all__ = [
     'NO_PAD', 'LOGO_PAD_TOP', 'LOGO_PAD_BOTTOM', 'GPIO_PAD', 'DAC_PAD', 'ADC_PAD',
     'BUILDING_PAD_TOP', 'BUILDING_PAD_BOTTOM',
     'NANO_VIN', 'VIN_PAD', 'NANO_RESET_0', 'RESET_0_PAD', 'NANO_RESET_1', 'RESET_1_PAD',
-    'NANO_GND_1', 'GND_1_PAD', 'NANO_GND_0', 'GND_0_PAD', 'NANO_3V3', 'VIN_3V3_PAD', 'NANO_5V', 'VIN_5V_PAD',
+    'NANO_GND_1', 'GND_1_PAD', 'NANO_GND_0', 'GND_0_PAD', 'NANO_3V3', 'NANO_5V',
     'D0_PAD', 'D1_PAD', 'D2_PAD', 'D3_PAD', 'D4_PAD', 'D5_PAD', 'D6_PAD', 'D7_PAD',
     'D8_PAD', 'D9_PAD', 'D10_PAD', 'D11_PAD', 'D12_PAD', 'D13_PAD', 'RESET_PAD', 'AREF_PAD',
     'A0_PAD', 'A1_PAD', 'A2_PAD', 'A3_PAD', 'A4_PAD', 'A5_PAD', 'A6_PAD', 'A7_PAD',
@@ -4906,8 +5769,8 @@ __all__ = [
 ]
 
 )";
-const uint32_t JUMPERLESS_MODULE_PY_HASHES[8] = { 0xE087762F, 0xF6FF4A6F, 0xAE6629EA, 0x8BBCCB9B, 0x211A88F7, 0x7ED8BA57, 0xAA5F9F89, 0x843D1F2A };
-const int JUMPERLESS_MODULE_PY_HASH_COUNT = 8;
+const uint32_t JUMPERLESS_MODULE_PY_HASHES[9] = { 0x9FDC1D64, 0xE087762F, 0xF6FF4A6F, 0xAE6629EA, 0x8BBCCB9B, 0x211A88F7, 0x7ED8BA57, 0xAA5F9F89, 0x843D1F2A };
+const int JUMPERLESS_MODULE_PY_HASH_COUNT = 9;
 #endif
 
 //==============================================================================
@@ -4921,13 +5784,15 @@ Type stub for Jumperless MicroPython Module
 
 This file provides type hints and autocomplete support for the jumperless module.
 All functions and constants are available globally without needing to import.
+
+Arguments are positional only (a keyword argument raises TypeError), which is
+why the signatures end in '/'. The exceptions are usb_audio_setup(),
+oled_print(), oled_add_text() and oled_add_shape(), which take keywords.
 """
 
-from typing import Union, Tuple, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple, Union, overload
 
-# ============================================================================
-# Custom Types
-# ============================================================================
+# === Custom Types ===
 
 class GPIOState:
     """GPIO state: HIGH, LOW, or FLOATING"""
@@ -4944,7 +5809,7 @@ class GPIODirection:
     def __str__(self) -> str: ...
 
 class GPIOPull:
-    """GPIO pull configuration: PULLUP, PULLDOWN, or NONE"""
+    """GPIO pull state: prints PULLUP, PULLDOWN, NO_PULL or BUS_KEEPER (int() 1, -1, 0, 2)"""
     def __bool__(self) -> bool: ...
     def __int__(self) -> int: ...
     def __float__(self) -> float: ...
@@ -4972,7 +5837,20 @@ class ProbePad:
     def __str__(self) -> str: ...
     def __eq__(self, other) -> bool: ...
     def __ne__(self, other) -> bool: ...
-    def __add__(self, other) -> str: ...
+    def __add__(self, other: Union[int, str]) -> Union[int, str]: ...
+    def __radd__(self, other: Union[int, str]) -> Union[int, str]: ...
+    def __sub__(self, other: int) -> int: ...
+    def __rsub__(self, other: int) -> int: ...
+    def __mul__(self, other: int) -> int: ...
+    def __rmul__(self, other: int) -> int: ...
+    def __floordiv__(self, other: int) -> int: ...
+    def __rfloordiv__(self, other: int) -> int: ...
+    def __mod__(self, other: int) -> int: ...
+    def __rmod__(self, other: int) -> int: ...
+    def __lt__(self, other: int) -> bool: ...
+    def __le__(self, other: int) -> bool: ...
+    def __gt__(self, other: int) -> bool: ...
+    def __ge__(self, other: int) -> bool: ...
 
 class Node:
     """Node object for hardware connections"""
@@ -4988,589 +5866,464 @@ NodeRef = Union[int, str, Node]
 DACChannel = Union[int, NodeRef]
 ADCChannel = int
 INASensor = int
-GPIOPin = Union[int, NodeRef]
-PWMPin = int
+GPIOPin = Union[int, Node]
+PWMPin = Union[int, Node]
 
-# ============================================================================
-# DAC Functions
-# ============================================================================
+# === DAC Functions ===
 
-def dac_set(channel: DACChannel, voltage: float, save: bool = True) -> None:
+def dac_set(channel: DACChannel, voltage: float, save: bool = True, /) -> None:
     """Set DAC output voltage (-8.0 to 8.0V)
-    
+
     Args:
         channel: 0-3, or DAC0, DAC1, TOP_RAIL, BOTTOM_RAIL
         voltage: Output voltage in volts (-8.0 to 8.0)
         save: Save to config file (default: True)
     """
-    ...
 
-def dac_get(channel: DACChannel) -> float:
+def dac_get(channel: DACChannel, /) -> float:
     """Get DAC output voltage
-    
+
     Args:
         channel: 0-3, or DAC0, DAC1, TOP_RAIL, BOTTOM_RAIL
-        
+
     Returns:
         Current voltage setting in volts
     """
-    ...
 
-def set_dac(channel: DACChannel, voltage: float, save: bool = True) -> None:
-    """Alias for dac_set()"""
-    ...
+set_dac = dac_set
+get_dac = dac_get
 
-def get_dac(channel: DACChannel) -> float:
-    """Alias for dac_get()"""
-    ...
+# === ADC Functions ===
 
-# ============================================================================
-# ADC Functions
-# ============================================================================
-
-def adc_get(channel: ADCChannel) -> float:
+def adc_get(channel: ADCChannel, /) -> float:
     """Read ADC input voltage
-    
+
     Args:
-        channel: 0-4 (0-3: 8V range, 4: 5V range)
-        
+        channel: int 0-7 (0-3: +-8 V, 4: 0-5 V, 5: probe pad sense, 7: probe tip).
+                 Pass the number, not the ADC0 node constant.
+
     Returns:
         Measured voltage in volts
     """
-    ...
 
-def get_adc(channel: ADCChannel) -> float:
-    """Alias for adc_get()"""
-    ...
+get_adc = adc_get
 
-# ============================================================================
-# INA Current/Power Monitor Functions
-# ============================================================================
+# === INA Current/Power Monitor Functions ===
 
-def ina_get_current(sensor: INASensor) -> float:
+def ina_get_current(sensor: INASensor, /) -> float:
     """Read current in amperes"""
-    ...
 
-def ina_get_voltage(sensor: INASensor) -> float:
-    """Read shunt voltage"""
-    ...
+def ina_get_voltage(sensor: INASensor, /) -> float:
+    """Read bus voltage in volts (same as ina_get_bus_voltage)"""
 
-def ina_get_bus_voltage(sensor: INASensor) -> float:
+def ina_get_bus_voltage(sensor: INASensor, /) -> float:
     """Read bus voltage"""
-    ...
 
-def ina_get_power(sensor: INASensor) -> float:
+def ina_get_power(sensor: INASensor, /) -> float:
     """Read power in watts"""
-    ...
 
-def get_ina_current(sensor: INASensor) -> float:
-    """Alias for ina_get_current()"""
-    ...
+get_ina_current = ina_get_current
+get_ina_voltage = ina_get_voltage
+get_ina_bus_voltage = ina_get_bus_voltage
+get_ina_power = ina_get_power
+get_current = ina_get_current
+get_voltage = ina_get_voltage
+get_bus_voltage = ina_get_bus_voltage
+get_power = ina_get_power
 
-def get_ina_voltage(sensor: INASensor) -> float:
-    """Alias for ina_get_voltage()"""
-    ...
+# === GPIO Functions ===
 
-def get_ina_bus_voltage(sensor: INASensor) -> float:
-    """Alias for ina_get_bus_voltage()"""
-    ...
-
-def get_ina_power(sensor: INASensor) -> float:
-    """Alias for ina_get_power()"""
-    ...
-
-def get_current(sensor: INASensor) -> float:
-    """Alias for ina_get_current()"""
-    ...
-
-def get_voltage(sensor: INASensor) -> float:
-    """Alias for ina_get_voltage()"""
-    ...
-
-def get_bus_voltage(sensor: INASensor) -> float:
-    """Alias for ina_get_bus_voltage()"""
-    ...
-
-def get_power(sensor: INASensor) -> float:
-    """Alias for ina_get_power()"""
-    ...
-
-# ============================================================================
-# GPIO Functions
-# ============================================================================
-
-def gpio_set(pin: GPIOPin, value: Union[bool, int, GPIOState]) -> None:
+def gpio_set(pin: GPIOPin, value: Union[bool, int, str, GPIOState], /) -> None:
     """Set GPIO pin state (HIGH/LOW)"""
-    ...
 
-def gpio_get(pin: GPIOPin) -> GPIOState:
+def gpio_get(pin: GPIOPin, /) -> GPIOState:
     """Read GPIO pin state (returns HIGH/LOW/FLOATING)"""
-    ...
 
-def gpio_set_dir(pin: GPIOPin, direction: Union[bool, int, str, GPIODirection]) -> None:
-    """Set GPIO pin direction (True/OUTPUT or False/INPUT)"""
-    ...
+def gpio_set_dir(pin: GPIOPin, direction: Union[bool, int, str, GPIODirection], /) -> None:
+    """Set GPIO pin direction: True/OUTPUT/'OUTPUT' or False/INPUT/'INPUT'. Ints use 0 = OUTPUT, 1 = INPUT."""
 
-def gpio_get_dir(pin: GPIOPin) -> GPIODirection:
+def gpio_get_dir(pin: GPIOPin, /) -> GPIODirection:
     """Get GPIO pin direction (returns INPUT or OUTPUT)"""
-    ...
 
-def gpio_set_pull(pin: GPIOPin, pull: Union[int, str, GPIOPull]) -> None:
-    """Set GPIO pull resistor (1/PULLUP, -1/PULLDOWN, 0/NONE)"""
-    ...
+def gpio_set_pull(pin: GPIOPin, pull: Union[int, bool, str, GPIOPull], /) -> None:
+    """Set pull: 1 or 'PULLUP', -1 or 'PULLDOWN', 0 or 'NO_PULL', 2 or 'BUS_KEEPER'"""
 
-def gpio_get_pull(pin: GPIOPin) -> GPIOPull:
-    """Get GPIO pull resistor (returns PULLUP, PULLDOWN, or NONE)"""
-    ...
+def gpio_get_pull(pin: GPIOPin, /) -> GPIOPull:
+    """Get GPIO pull state (prints PULLUP, PULLDOWN, NO_PULL or BUS_KEEPER)"""
 
 # GPIO Aliases
-def set_gpio(pin: GPIOPin, value: Union[bool, int, GPIOState]) -> None:
-    """Alias for gpio_set()"""
-    ...
+set_gpio = gpio_set
+get_gpio = gpio_get
+set_gpio_dir = gpio_set_dir
+get_gpio_dir = gpio_get_dir
+set_gpio_pull = gpio_set_pull
+get_gpio_pull = gpio_get_pull
 
-def get_gpio(pin: GPIOPin) -> GPIOState:
-    """Alias for gpio_get()"""
-    ...
+def gpio_set_read_floating(pin: GPIOPin, enabled: bool, /) -> None:
+    """Enable/disable floating detection in the background GPIO scan (LED/OLED readout). gpio_get() is not affected."""
 
-def set_gpio_dir(pin: GPIOPin, direction: Union[bool, int, str, GPIODirection]) -> None:
-    """Alias for gpio_set_dir()"""
-    ...
+def gpio_get_read_floating(pin: GPIOPin, /) -> bool:
+    """Get whether the background GPIO scan does floating detection on this pin"""
 
-def get_gpio_dir(pin: GPIOPin) -> GPIODirection:
-    """Alias for gpio_get_dir()"""
-    ...
+set_gpio_read_floating = gpio_set_read_floating
+get_gpio_read_floating = gpio_get_read_floating
 
-def set_gpio_pull(pin: GPIOPin, pull: Union[int, str, GPIOPull]) -> None:
-    """Alias for gpio_set_pull()"""
-    ...
+def gpio_claim_pin(pin: GPIOPin, /) -> None:
+    """Claim pin for timing-critical use. Pass GPIO_1..GPIO_8 or 20-27 (plain 1-10 are read as RP pin numbers here)."""
 
-def get_gpio_pull(pin: GPIOPin) -> GPIOPull:
-    """Alias for gpio_get_pull()"""
-    ...
-
-def gpio_set_read_floating(pin: GPIOPin, enable: bool) -> None:
-    """Set whether GPIO reads as floating when disconnected"""
-    ...
-
-def gpio_get_read_floating(pin: GPIOPin) -> bool:
-    """Get whether GPIO reads as floating when disconnected"""
-    ...
-
-def set_gpio_read_floating(pin: GPIOPin, enable: bool) -> None:
-    """Alias for gpio_set_read_floating()"""
-    ...
-
-def get_gpio_read_floating(pin: GPIOPin) -> bool:
-    """Alias for gpio_get_read_floating()"""
-    ...
-
-def gpio_claim_pin(pin: GPIOPin) -> None:
-    """Claim pin for timing-critical use (e.g. NeoPixels); release when done"""
-    ...
-
-def gpio_release_pin(pin: GPIOPin) -> None:
-    """Release a previously claimed pin"""
-    ...
+def gpio_release_pin(pin: GPIOPin, /) -> None:
+    """Release a previously claimed pin (GPIO_1..GPIO_8 or 20-27, as for gpio_claim_pin())"""
 
 def gpio_release_all_pins() -> None:
     """Release all claimed GPIO pins"""
-    ...
 
-# ============================================================================
-# PWM Functions
-# ============================================================================
+# === PWM Functions ===
 
-def pwm(pin: PWMPin, frequency: float = 1000.0, duty_cycle: float = 0.5) -> None:
+def pwm(pin: PWMPin, frequency: float = 1.0, duty_cycle: float = 0.5, /) -> None:
     """Setup PWM on GPIO pin (pins 1-8 only)
-    
+
     Args:
-        pin: GPIO pin 1-8
-        frequency: 0.001Hz to 62.5MHz (default 1000Hz)
+        pin: GPIO pin 1-8, or GPIO_1..GPIO_8
+        frequency: 0.01 Hz to 62.5 MHz (default 1.0 Hz)
         duty_cycle: 0.0 to 1.0 (default 0.5 = 50%)
     """
-    ...
 
-def pwm_set_duty_cycle(pin: PWMPin, duty_cycle: float) -> None:
+def pwm_set_duty_cycle(pin: PWMPin, duty_cycle: float, /) -> None:
     """Set PWM duty cycle (0.0 to 1.0)"""
-    ...
 
-def pwm_set_frequency(pin: PWMPin, frequency: float) -> None:
-    """Set PWM frequency (0.001Hz to 62.5MHz)"""
-    ...
+def pwm_set_frequency(pin: PWMPin, frequency: float, /) -> None:
+    """Set PWM frequency (0.01 Hz to 62.5 MHz); starts PWM if it is not running"""
 
-def pwm_stop(pin: PWMPin) -> None:
+def pwm_stop(pin: PWMPin, /) -> None:
     """Stop PWM on pin"""
-    ...
 
 # PWM Aliases
-def set_pwm(pin: PWMPin, frequency: float = 1000.0, duty_cycle: float = 0.5) -> None:
-    """Alias for pwm()"""
-    ...
+set_pwm = pwm
+set_pwm_duty_cycle = pwm_set_duty_cycle
+set_pwm_frequency = pwm_set_frequency
+stop_pwm = pwm_stop
 
-def set_pwm_duty_cycle(pin: PWMPin, duty_cycle: float) -> None:
-    """Alias for pwm_set_duty_cycle()"""
-    ...
+# === Waveform Generator Functions ===
 
-def set_pwm_frequency(pin: PWMPin, frequency: float) -> None:
-    """Alias for pwm_set_frequency()"""
-    ...
+def wavegen_set_output(output: DACChannel, /) -> None:
+    """Set wavegen output: DAC0, DAC1, TOP_RAIL, BOTTOM_RAIL, or 0-3 (default DAC1)"""
 
-def stop_pwm(pin: PWMPin) -> None:
-    """Alias for pwm_stop()"""
-    ...
+def wavegen_set_freq(hz: float, /) -> None:
+    """Set frequency in Hz (values <= 0 become 0.0001; default 100 Hz)"""
 
-# ============================================================================
-# Waveform Generator Functions
-# ============================================================================
+def wavegen_set_wave(shape: Union[int, str], /) -> None:
+    """Set waveform shape: SINE, TRIANGLE, SAWTOOTH/RAMP, SQUARE (ARBITRARY raises NotImplementedError)"""
 
-def wavegen_set_output(channel: DACChannel) -> None:
-    """Set wavegen output: DAC0, DAC1, TOP_RAIL, or BOTTOM_RAIL"""
-    ...
+def wavegen_set_sweep(start_hz: float, end_hz: float, seconds: float, /) -> None:
+    """Store sweep parameters (not implemented yet: no sweep runs)"""
 
-def wavegen_set_freq(hz: float) -> None:
-    """Set frequency (0.0001 to 10000 Hz)"""
-    ...
+def wavegen_set_amplitude(vpp: float, /) -> None:
+    """Set amplitude in volts peak-to-peak (default 3.3 Vpp)"""
 
-def wavegen_set_wave(shape: Union[int, str]) -> None:
-    """Set waveform shape: SINE, TRIANGLE, SAWTOOTH, SQUARE"""
-    ...
+def wavegen_set_offset(v: float, /) -> None:
+    """Set DC offset in volts (default 1.65 V)"""
 
-def wavegen_set_sweep(start_hz: float, end_hz: float, seconds: float) -> None:
-    """Configure linear frequency sweep"""
-    ...
-
-def wavegen_set_amplitude(vpp: float) -> None:
-    """Set amplitude (0.0 to 16.0 Vpp)"""
-    ...
-
-def wavegen_set_offset(v: float) -> None:
-    """Set DC offset (-8.0 to +8.0 V)"""
-    ...
-
-def wavegen_start(run: bool = True) -> None:
+def wavegen_start(run: bool = True, /) -> None:
     """Start waveform generation"""
-    ...
 
 def wavegen_stop() -> None:
     """Stop waveform generation"""
-    ...
 
 def wavegen_get_output() -> int:
-    """Get current output channel"""
-    ...
+    """Get current output channel: 0 DAC0, 1 DAC1, 2 TOP_RAIL, 3 BOTTOM_RAIL"""
 
 def wavegen_get_freq() -> float:
-    """Get current frequency"""
-    ...
+    """Get current frequency in Hz"""
 
 def wavegen_get_wave() -> int:
     """Get current waveform"""
-    ...
 
 def wavegen_get_amplitude() -> float:
-    """Get current amplitude"""
-    ...
+    """Get current amplitude in volts peak-to-peak"""
 
 def wavegen_get_offset() -> float:
-    """Get current offset"""
-    ...
+    """Get current offset in volts"""
 
 def wavegen_is_running() -> bool:
     """Check if wavegen is active"""
-    ...
 
 # Wavegen Aliases
-def set_wavegen_output(channel: DACChannel) -> None:
-    """Alias for wavegen_set_output()"""
-    ...
+set_wavegen_output = wavegen_set_output
+set_wavegen_freq = wavegen_set_freq
+set_wavegen_wave = wavegen_set_wave
+set_wavegen_sweep = wavegen_set_sweep
+set_wavegen_amplitude = wavegen_set_amplitude
+set_wavegen_offset = wavegen_set_offset
+start_wavegen = wavegen_start
+stop_wavegen = wavegen_stop
+get_wavegen_output = wavegen_get_output
+get_wavegen_freq = wavegen_get_freq
+get_wavegen_wave = wavegen_get_wave
+get_wavegen_amplitude = wavegen_get_amplitude
+get_wavegen_offset = wavegen_get_offset
 
-def set_wavegen_freq(hz: float) -> None:
-    """Alias for wavegen_set_freq()"""
-    ...
+# === USB Audio (UAC2 microphone streaming the ADCs to the host) ===
 
-def set_wavegen_wave(shape: Union[int, str]) -> None:
-    """Alias for wavegen_set_wave()"""
-    ...
+def usb_audio_setup(left: int = 0, right: int = 1, full_scale: Optional[float] = None,
+                    dc_block: bool = True) -> bool:
+    """Pick the ADC channels (distinct, from 0-4 and 6) and the input volts that map to
+    PCM full scale (0.05-20.0; None keeps the current value), then enable the mic.
+    Takes keywords. If the mic is not advertised yet, every CDC port drops for ~2 s."""
 
-def set_wavegen_sweep(start_hz: float, end_hz: float, seconds: float) -> None:
-    """Alias for wavegen_set_sweep()"""
-    ...
+audio_setup = usb_audio_setup
 
-def set_wavegen_amplitude(vpp: float) -> None:
-    """Alias for wavegen_set_amplitude()"""
-    ...
+def usb_audio_enable() -> bool:
+    """Add the UAC2 microphone to the USB config and re-enumerate (~2 s CDC drop).
+    True on success or if already enabled. False on the OG."""
 
-def set_wavegen_offset(v: float) -> None:
-    """Alias for wavegen_set_offset()"""
-    ...
+def usb_audio_disable() -> bool:
+    """Remove the microphone and re-enumerate (~2 s CDC drop) if it was enabled."""
 
-def start_wavegen(run: bool = True) -> None:
-    """Alias for wavegen_start()"""
-    ...
+usb_audio_teardown = usb_audio_disable
 
-def stop_wavegen() -> None:
-    """Alias for wavegen_stop()"""
-    ...
+def usb_audio_is_enabled() -> bool:
+    """True if the mic is currently advertised in the USB descriptor"""
 
-def get_wavegen_output() -> int:
-    """Alias for wavegen_get_output()"""
-    ...
+def usb_audio_active() -> bool:
+    """True while the host has the input device open and frames are flowing"""
 
-def get_wavegen_freq() -> float:
-    """Alias for wavegen_get_freq()"""
-    ...
+def usb_audio_status() -> Dict:
+    """Dict: enabled, streaming, host_open, left, right, full_scale, dc_block, sample_rate,
+    pending_rate, frames_sent, fifo_overflow, adc_overrun, late_irq, resyncs,
+    probe_pauses, claim_fail, init_fail"""
 
-def get_wavegen_wave() -> int:
-    """Alias for wavegen_get_wave()"""
-    ...
+audio_status = usb_audio_status
 
-def get_wavegen_amplitude() -> float:
-    """Alias for wavegen_get_amplitude()"""
-    ...
+def usb_audio_set_range(volts: float, /) -> bool:
+    """Set full scale, 0.05-20.0 V (ValueError otherwise). Applies immediately, not saved."""
 
-def get_wavegen_offset() -> float:
-    """Alias for wavegen_get_offset()"""
-    ...
+def usb_audio_set_rate(hz: int, /) -> bool:
+    """Set the sample rate: 8000, 9600, 12000, 16000, 24000 or 48000 (default 16000).
+    Deferred until the host closes the mic if it is open. Not saved."""
 
-# ============================================================================
-# Node Connection Functions
-# ============================================================================
+def usb_audio_save() -> bool:
+    """Save the enabled flag, channels, rate, full_scale and dc_block to the [usb_audio] config"""
 
-def node(name_or_id: Union[str, int, Node]) -> Node:
+# === Node Connection Functions ===
+
+def node(name_or_id: Union[str, int, Node], /) -> Node:
     """Create a node object from string name or integer ID"""
-    ...
 
-def connect(node1: NodeRef, node2: NodeRef, duplicates: int = -1) -> None:
+def connect(node1: NodeRef, node2: NodeRef, duplicates: int = -1, /) -> None:
     """Connect two nodes
-    
+
     Args:
         node1, node2: Nodes to connect (int, string, or Node constant)
         duplicates: Duplicate connection behavior (default: -1)
-            -1: Just add the connection (standard behavior, no duplicate management)
+            -1: Use the config default for this kind of connection ([routing] stack_*)
             0: Force exactly 0 duplicates (remove any existing duplicates)
             1+: Force exactly N duplicates (add/remove connections to reach count)
-    
+
     Example:
-        connect(1, 5)              # Add connection without managing duplicates
-        connect(1, 5, duplicates=0)  # Ensure no duplicate paths exist
-        connect(1, 5, duplicates=2)  # Force exactly 2 duplicate paths
+        connect(1, 5)        # Use the config default
+        connect(1, 5, 0)     # Ensure no duplicate paths exist
+        connect(1, 5, 2)     # Force exactly 2 duplicate paths
     """
-    ...
 
-def disconnect(node1: NodeRef, node2: NodeRef) -> None:
+def disconnect(node1: NodeRef, node2: NodeRef, /) -> None:
     """Disconnect two nodes (set node2 to -1 to disconnect all from node1)"""
-    ...
 
-def fast_connect(node1: NodeRef, node2: NodeRef, duplicates: int = -1) -> None:
-    """Connect two nodes, skipping LED computation
-    
-    This function adds connections without updating LED state. Useful when making
-    many connections at once - you can defer LED updates until all connections are done.
-    
-    Note: This is not much faster overall, it just skips LED updates for bulk operations.
-    
+def fast_connect(node1: NodeRef, node2: NodeRef, duplicates: int = -1, /) -> None:
+    """Connect two nodes with a minimal immediate reroute (no parallel/duplicate
+    paths, no net-colour rebuild). Lower latency than connect(); the bridge gets a
+    single path until the next normal refresh.
+
     Args:
         node1, node2: Nodes to connect (int, string, or Node constant)
         duplicates: Same behavior as connect() (default: -1)
-    
-    Example:
-        # Make multiple connections without LED updates
-        for i in range(10):
-            fast_connect(i, i+10)
-        # LEDs update automatically after loop completes
     """
-    ...
 
-def fast_disconnect(node1: NodeRef, node2: NodeRef) -> None:
-    """Disconnect two nodes, skipping LED computation
-    
-    Same LED-skipping behavior as fast_connect(). Useful for bulk disconnections.
-    
+def fast_disconnect(node1: NodeRef, node2: NodeRef, /) -> None:
+    """Disconnect two nodes with the same minimal immediate reroute as fast_connect()
+
     Args:
         node1, node2: Nodes to disconnect
     """
-    ...
 
 def nodes_clear() -> None:
     """Clear all connections"""
-    ...
 
-def is_connected(node1: NodeRef, node2: NodeRef) -> ConnectionState:
-    """Check if nodes are connected (returns CONNECTED or DISCONNECTED)"""
-    ...
+def is_connected(node1: NodeRef, node2: NodeRef, /) -> ConnectionState:
+    """Check if nodes are connected (returns CONNECTED or DISCONNECTED; truthy only for a direct bridge)"""
 
-def nodes_save(slot: int = -1) -> int:
+def nodes_save(slot: int = -1, /) -> int:
     """Save connections to slot (default: current slot)
-    
+
     Returns:
         Slot number that was saved to
     """
-    ...
 
-
+def nodes_discard() -> None:
+    """Revert to the state at the start of this MicroPython session"""
 
 def nodes_has_changes() -> bool:
     """Check if there are unsaved changes"""
-    ...
 
-# ============================================================================
-# Net Information Functions
-# ============================================================================
+# === Undo / Redo / History ===
 
-def get_net_name(netNum: int) -> Optional[str]:
+def undo() -> bool:
+    """Undo the last change in the active slot (always False on the OG)"""
+
+def redo() -> bool:
+    """Redo the last undone change (always False on the OG)"""
+
+def history_position() -> int:
+    """0 = at the head; -N after N undos (0 on the OG)"""
+
+def history_size() -> int:
+    """Transactions recorded for the active slot, excluding the redo tail (0 on the OG)"""
+
+def history_label(offset: int = 0, /) -> str:
+    """Label of a history step: 0 = the step the next undo would revert, -1 = one before,
+    +1 = the step the next redo would apply. '' if none (or on the OG)."""
+
+def history_jump(position: int, /) -> bool:
+    """Undo/redo step by step to position (history_position() coordinates: 0 or negative)"""
+
+def history_snapshot() -> bool:
+    """Take a history snapshot. False when snapshot storage is not allocated (always on the OG)."""
+
+def history_snapshot_count() -> int:
+    """Number of history snapshots"""
+
+# === Net Information Functions ===
+
+def get_net_name(netNum: int, /) -> Optional[str]:
     """Get the name of a net"""
-    ...
 
-def set_net_name(netNum: int, name: Optional[str]) -> None:
+def set_net_name(netNum: int, name: Optional[str], /) -> None:
     """Set a custom net name (pass None or empty string to reset)"""
-    ...
 
-def get_net_color(netNum: int) -> int:
+def get_net_color(netNum: int, /) -> int:
     """Get net color as 0xRRGGBB hex value"""
-    ...
 
-def get_net_color_name(netNum: int) -> str:
+def get_net_color_name(netNum: int, /) -> str:
     """Get net color as human-readable string"""
-    ...
 
-def set_net_color(netNum: int, color: Union[str, int], r: int = None, g: int = None, b: int = None) -> bool:
-    """Set net color by name, hex string, or RGB values
-    
+@overload
+def set_net_color(netNum: int, r: int, g: int, b: int, /) -> bool: ...
+@overload
+def set_net_color(netNum: int, color: Union[str, int, tuple, list], /) -> bool:
+    """Set net color by name, hex string, 0xRRGGBB int, (r, g, b), or r, g, b
+
+    Takes exactly 2 or 4 arguments; 3 arguments raise ValueError.
+
     Args:
         netNum: Net number
-        color: Color name ("red", "blue"), hex string ("#FF0000"), or RGB int
-        r, g, b: Optional RGB values (0-255)
-        
+        color: Color name ("red", "blue"), hex string ("#FF0000"), 0xRRGGBB int,
+               or an (r, g, b) tuple/list
+        r, g, b: RGB values (0-255), in place of color
+
     Returns:
         True on success, False on failure
     """
-    ...
 
 def get_num_nets() -> int:
-    """Get number of active nets"""
-    ...
+    """Get the number of nets, including net 0 and the reserved nets; valid net numbers are 0..get_num_nets()-1"""
 
 def get_num_bridges() -> int:
     """Get number of bridges"""
-    ...
 
-def get_net_nodes(netNum: int) -> str:
+def get_net_nodes(netNum: int, /) -> str:
     """Get comma-separated list of nodes in a net"""
-    ...
 
-def get_bridge(bridgeIdx: int) -> Tuple[int, int, int]:
-    """Get bridge info as tuple (node1, node2, duplicates)"""
-    ...
+def get_bridge(bridgeIdx: int, /) -> Optional[Tuple[int, int, int]]:
+    """Get bridge info as tuple (node1, node2, duplicates), or None for an invalid index"""
 
-def get_net_info(netNum: int) -> Dict[str, Union[str, int]]:
-    """Get full net info as dict with keys: name, number, color, color_name, nodes"""
-    ...
+def get_net_info(netNum: int, /) -> Optional[Dict[str, Union[str, int]]]:
+    """Get full net info as dict with keys: name, number, color, color_name, nodes (None outside 0..59)"""
 
 # Net Info Aliases
-def net_name(netNum: int) -> Optional[str]:
-    """Alias for get_net_name()"""
-    ...
-
-def net_color(netNum: int) -> int:
-    """Alias for get_net_color()"""
-    ...
-
-def net_info(netNum: int) -> Dict[str, Union[str, int]]:
-    """Alias for get_net_info()"""
-    ...
+net_name = get_net_name
+net_info = get_net_info
 
 def get_all_nets() -> List[Dict[str, Union[str, int]]]:
     """Get list of all nets with full info"""
-    ...
 
-def set_net_color_hsv(netNum: int, h: float, s: float = -1, v: float = -1) -> bool:
+def set_net_color_hsv(netNum: int, h: float, s: float = -1, v: float = -1, /) -> bool:
     """Set net color using HSV color space (auto-detects 0.0-1.0 vs 0-255 range)
-    
+
     Args:
         netNum: The net number
         h: Hue value (0.0-1.0 or 0-255, auto-detected based on value)
         s: Saturation (0.0-1.0 or 0-255, default: max saturation if not provided)
         v: Value/brightness (0.0-1.0 or 0-255, default: 32 for reasonable brightness)
-    
+
     Returns:
         True on success, False on failure
-    
+
     Example:
-        set_net_color_hsv(0, 0.0)           # Red at default brightness
-        set_net_color_hsv(1, 0.33)          # Green  
+        set_net_color_hsv(6, 0.0)           # Red at default brightness
+        set_net_color_hsv(1, 0.33)          # Green
         set_net_color_hsv(2, 0.66, 1.0, 1.0)  # Blue at max brightness
     """
-    ...
 
-# ============================================================================
-# Path Query Functions
-# ============================================================================
+# === Path Query Functions ===
 
-def get_num_paths(include_duplicates: bool = True) -> int:
+def get_num_paths(include_duplicates: bool = True, /) -> int:
     """Get the number of routing paths
-    
+
     Args:
         include_duplicates: If True, count all paths. If False, count only primary paths.
-    
+
     Returns:
         Number of paths
-    
+
     Example:
         total = get_num_paths()           # All paths including duplicates
         primary = get_num_paths(False)    # Only primary paths
     """
-    ...
 
-def get_path_info(path_idx: int) -> Optional[Dict]:
+def get_path_info(path_idx: int, /) -> Optional[Dict]:
     """Get detailed routing path information
-    
+
     Args:
-        path_idx: Path index (0 to get_num_paths()-1)
-    
+        path_idx: Path index (0 to get_num_paths(False)-1)
+
     Returns:
         Dict with keys: node1, node2, net, chips, x, y, duplicate
         Returns None if index is invalid
-    
+
     Example:
         path = get_path_info(0)
         if path:
             print(f"Path from {path['node1']} to {path['node2']}")
     """
-    ...
 
 def get_all_paths() -> List[Dict]:
     """Get all routing paths as a list of dicts
-    
+
     Returns:
         List of path dicts, same format as get_path_info()
-    
+
     Example:
         for path in get_all_paths():
             print(f"{path['node1']} -> {path['node2']}")
     """
-    ...
 
-def get_path_between(node1: int, node2: int) -> Optional[Dict]:
+def get_path_between(node1: Union[int, Node], node2: Union[int, Node], /) -> Optional[Dict]:
     """Query the routing path between two specific nodes
-    
+
     Args:
         node1, node2: Nodes to query path between
-    
+
     Returns:
         Path dict if found, None otherwise
-    
+
     Example:
         path = get_path_between(1, 5)
         if path:
             print(f"Route uses chips: {path['chips']}")
     """
-    ...
 
-# ============================================================================
-# Net Current Scan (background voltage/current sensing)
-# ============================================================================
+# === Net Current Scan (background voltage/current sensing) ===
 
-def get_node_voltage(node: Union[int, str, "Node"]) -> Optional[float]:
+def get_node_voltage(node: Union[int, str, Node], /) -> Optional[float]:
     """Get the voltage of a routed node measured by the background net
     voltage scan (enabled by [display] net_currents / the 'i' command)
 
@@ -5586,13 +6339,14 @@ def get_node_voltage(node: Union[int, str, "Node"]) -> Optional[float]:
         if v is not None:
             print(f"Row 15 sits at {v:.2f} V")
     """
-    ...
 
-def get_net_current(netNum: int) -> Optional[Dict]:
+node_voltage = get_node_voltage
+
+def get_net_current(netNum: int, /) -> Optional[Dict]:
     """Get the current flowing in a net's dominant path
 
     Args:
-        netNum: Net number (1 to get_num_nets())
+        netNum: Net number (1 to get_num_nets()-1)
 
     Returns:
         Dict with keys: current_mA (magnitude), voltage (midpoint),
@@ -5604,9 +6358,10 @@ def get_net_current(netNum: int) -> Optional[Dict]:
         if info:
             print(f"{info['current_mA']:.2f} mA from {info['from_node']} to {info['to_node']}")
     """
-    ...
 
-def get_path_current(path_idx: int) -> Optional[float]:
+net_current = get_net_current
+
+def get_path_current(path_idx: int, /) -> Optional[float]:
     """Get the signed current through one routing path
 
     Args:
@@ -5622,28 +6377,25 @@ def get_path_current(path_idx: int) -> Optional[float]:
         if i is not None:
             print(f"Path 0 carries {abs(i):.2f} mA")
     """
-    ...
 
-# ============================================================================
-# Slot Management
-# ============================================================================
+path_current = get_path_current
 
-def switch_slot(slot: int) -> int:
+# === Slot Management ===
+
+def switch_slot(slot: int, /) -> int:
     """Switch to a different slot (0-7)
-    
+
     Returns:
         Previous slot number
     """
-    ...
 
-CURRENT_SLOT: int
-"""Current active slot number"""
+def CURRENT_SLOT() -> int:
+    """Current active slot number (0-7; 99 in the python context, -2 when a file
+    context is active). A function: call it, CURRENT_SLOT()."""
 
-# ============================================================================
-# Projects and Parts (guided placement)
-# ============================================================================
+# === Projects and Parts (guided placement) ===
 
-def load_project(name_or_path: str) -> bool:
+def load_project(name_or_path: str, /) -> bool:
     """Load a project, or any slot YAML, into the live state
 
     THE TWO FORMS MEAN DIFFERENT THINGS.
@@ -5677,19 +6429,17 @@ def load_project(name_or_path: str) -> bool:
         load_project("/projects/555/555_run.yaml")  # that file, literally
         load_project("/slots/slot3.yaml")           # any slot YAML
     """
-    ...
 
 def place_part(name: str, row: int, pins_json: str, footprint: str = "",
-               type: str = "", value: str = "") -> int:
+               type: str = "", value: str = "", part_id: str = "", /) -> int:
     """Place a part and expand its pins into bridges
 
     Args:
         name: Part name, 1-15 characters, unique (remove_part first to replace)
-        row: Breadboard row of pin 1's REAL hole. Plain SIP is legal on
-             either half (1-60); a DIP's half encodes its orientation -
-             31-60 = dot/notch bottom-left, 1-30 = rotated 180 with pin 1
-             top-right; axial2's pin 1 MUST be on the top half (1-30) so
-             pin 2 (row+30) lands across the ravine.
+        row: Breadboard row of pin 1. Plain SIP is legal on either half
+             (1-60); a DIP's pin 1 (the dot/notch) MUST be on the bottom half
+             (31-60) - real chips sit that way; axial2's pin 1 MUST be on the
+             top half (1-30) so pin 2 (row+30) lands across the ravine.
         pins_json: Pins map, e.g.
             '{"A": {"pin": 1, "connect": "GND"}, "B": {"pin": 2, "connect": 7}}'
             pin:     1-based physical pin, placed by the footprint geometry
@@ -5704,6 +6454,8 @@ def place_part(name: str, row: int, pins_json: str, footprint: str = "",
                    the ravine; radial parts like caps/LEDs use sip2 instead).
         type: Optional part type (resistor|capacitor|diode|led|bjt|fet|ic)
         value: Optional value string ("10k", "NE555")
+        part_id: Optional library part id; placing the same part_id at the same
+                 row and footprint again replaces the old one
 
     Returns:
         0 on success, -1 on failure (the reason is printed)
@@ -5716,15 +6468,13 @@ def place_part(name: str, row: int, pins_json: str, footprint: str = "",
         place_part("R1", 10, '{"A": {"pin": 1, "connect": "TOP_RAIL"}, '
                              '"B": {"pin": 2, "connect": 6}}', "axial2")
     """
-    ...
 
-def remove_part(name: str) -> int:
+def remove_part(name: str, /) -> int:
     """Remove a part: its expansion bridges, its {NAME}_{PIN} net names and its entry
 
     Returns:
         0 on success, -1 when there is no part with that name
     """
-    ...
 
 def list_parts() -> List[Dict]:
     """List the parts in the loaded state
@@ -5760,7 +6510,88 @@ def list_parts() -> List[Dict]:
             print(p['name'], p['footprint'], p['placement'],
                   'placed' if p['placed'] else 'pending')
     """
-    ...
+
+def remove_part_pin(name: str, pin: str, row: int = -1, /) -> int:
+    """Take one leg off a placed part (its bridge, its net name). Removing the last
+    leg removes the part. row picks between two pins with the same name. 0 / -1."""
+
+def parts_clear() -> int:
+    """Remove every placed part. Returns how many."""
+
+# --- The part library (built into the firmware; works on both boards) ---
+
+def partdb_list(cls: str | None = None, /) -> list[str]:
+    """Ids of every part in the library. cls narrows it: "LOGIC", "ANALOG", "DISCRETE",
+    "TRANSISTOR", "DISPLAY", "MODULE" (any case); any other string raises ValueError."""
+
+def partdb_find(name: str, /) -> dict | None:
+    """One library part by id or alias, case-insensitive, or None. Keys include id, name,
+    desc, class, subclass, package, placeable, pins, roles (and aliases, value, driver,
+    i2c, whoami, fingerprint, vectors, vec_supply, icc, vec when the part has them)."""
+
+def partdb_i2c(addr: int, /) -> list[str]:
+    """Ids of the library parts that answer at that I2C address (0-127), the one the
+    firmware would ask first listed first."""
+
+def partdb_place(id: str, rows: int | list[int], /) -> str | None:
+    """Place a library part, as Parts > Place Part does. rows: pin 1's row; or [top, bottom]
+    for a two-lead part (rows n and n+30); or one row per pin in partdb_find(id)["pins"]
+    order. Returns the placed part's name (for remove_part/part_test), or None if refused."""
+
+# --- The parts tester (V5 only: on the OG these measure nothing and report status -2) ---
+# status: 0 ok, -1 bad arguments, -2 busy/OG, -3 too much wiring on those rows,
+# -4 a row reads powered, -5 no free routable GPIO, -6 no clean ADC lane,
+# -7 crossbar refused a connection. Refusal reasons print on the main serial port.
+# Measuring calls briefly lift wiring on the rows they measure, then restore it.
+
+def parts_scan(place: bool = False, wire: bool = False, /) -> dict:
+    """Parts > Auto Scan: lifts all wiring (restored after), about 30 s on a full board.
+    Keys: status, seconds, hits, flags (60 ints), lines, placed, found (list of dicts with
+    a kind of "part"/"chip"/"i2c"/"display"/"module"). parts_scan(True) adds and identifies parts."""
+
+def part_test(name: str, assign: bool = False, /) -> dict | None:
+    """Parts > Test Part on one placed part; None if nothing by that name is placed.
+    kind: "part", "seated", "chip", "display" or "unsupported". part_test(name, True): a generic
+    IC whose vectors match a library part is replaced by it (key assigned)."""
+
+def part_measure(row1: int, row2: int, row3: int = -1, /) -> dict:
+    """Identify the part on those rows: type, confidence, value, value2, rows, roles,
+    color (LEDs), degraded, status, lifted, plus screen (2 rows) or map (3 rows)."""
+
+def part_identify(row1: int, row2: int, row3: int = -1, /) -> str:
+    """The same measurement as part_measure() as one line of text ("type=RESISTOR conf=0.90 ...")"""
+
+def part_resistance(row_a: int, row_b: int, /) -> dict:
+    """Four-wire resistance: status, measured (0 above roughly 90k), ohms, linearity, lifted"""
+
+def part_capacitance(row_a: int, row_b: int, /) -> dict:
+    """Capacitance (roughly 5 nF and up): status, present, farads (0.0 = present but
+    unmeasured), tau_ms, lifted"""
+
+def part_iv(row_a: int, row_b: int, mA: float, v_max: float = 5.5, /) -> dict:
+    """One I-V point: drive row_a until mA (0-10) flows or the drive reaches v_max (at most
+    6.5). Keys: status, reached, volts, mA, lifted."""
+
+def part_identify_chip(base_row: int, width: int, gnd_row: int = -1, vdd_row: int = -1, /) -> dict:
+    """Find a DIP's supply pins, read its clamp fingerprint, then POWER it and run the truth
+    tables of every library part that could fit (10-30 s). Keys: kind, status, rails, base_row,
+    width, package, gnd_row, vdd_row, fingerprint, candidates, verdicts, rotated, pin1_rows,
+    icc_mA, matches."""
+
+def part_fingerprint(base_row: int, width: int, gnd_row: int, vdd_row: int, /) -> str:
+    """Unpowered clamp fingerprint as one line ("status=0 ... fp=GGGGGGG-GGGBGGG- match=...").
+    fp: G junction to ground, V to supply, B both, N open, T hard tie, - supply pin, x not probed."""
+
+def part_vectors(base_row: int, width: int, gnd_row: int, vdd_row: int, /) -> str:
+    """POWERS the chip and runs the library candidates' truth tables; one line of text
+    ("status=0 tried=2 shown=2 pass=1 cands=7447(r):pass(12.3mA),...")."""
+
+def part_run_vectors(base_row: int, width: int, gnd_row: int, vdd_row: int,
+                     in_pins: list[int], out_pins: list[int], steps: list[int],
+                     supply: float = 5, rotated: bool = False, /) -> dict:
+    """POWERS the chip and drives your own inputs: bit i of each step drives in_pins[i].
+    supply 5 (top rail, default) or 3.3 (DAC0). Keys: status, supply, icc_mA, outputs
+    (bit o = out_pins[o] read high), undefined."""
 
 def guide_progress() -> int:
     """Guided-placement progress of the loaded state
@@ -5768,687 +6599,594 @@ def guide_progress() -> int:
     Returns:
         The saved guide step, or -1 when no guide source is loaded
     """
-    ...
 
-# ============================================================================
-# Context Control
-# ============================================================================
+# === Context Control ===
 
 def context_toggle() -> None:
     """Toggle connection context between 'global' and 'python' modes"""
-    ...
 
 def context_get() -> str:
     """Get current context name ('global' or 'python')"""
-    ...
 
-# ============================================================================
-# OLED Display Functions
-# ============================================================================
+# === Background Callback and State Snapshot ===
 
-def oled_print(text: Union[str, int, float, Node, GPIOState, ConnectionState], size: int = 2) -> None:
-    """Display text on OLED (size: 1 or 2)"""
-    ...
+def bg_start(callback: Optional[Callable[[int], None]], interval_ms: int = 50, /) -> None:
+    """Call callback(now_ms) in the background every interval_ms (at least 10 ms).
+    bg_start(None) stops it; a callback that raises is deactivated."""
 
-def oled_clear() -> None:
-    """Clear OLED display"""
-    ...
+def bg_stop() -> None:
+    """Stop the background callback"""
+
+def bg_active() -> bool:
+    """True while a background callback is registered"""
+
+def get_state() -> str:
+    """The board state as JSON (sections power, nets, gpio, overlays)"""
+
+def set_state(json: str, clear_first: bool = True, from_wokwi: bool = False, /) -> int:
+    """Apply a JSON state. Returns 0 on success, -1 on failure."""
+
+# === Memory ===
+
+def mem_report() -> None:
+    """Print where the RAM is: the MicroPython heap now and how far it can still
+    grow, the firmware's C heap and the part of it MicroPython may not take, what
+    else holds RAM, and the [micropython] config keys in force."""
+
+def mem_status() -> dict:
+    """The same figures as mem_report(), as a dict (sizes in bytes).
+
+    Keys: heap_total, heap_used, heap_free, heap_areas, heap_can_grow,
+    heap_limit, c_heap_total, c_heap_free, c_heap_floor, editor_held_back,
+    editor_buffer, overlay_buffers, api_scratch, psram (bool), and the config
+    keys cfg_heap_kb, cfg_heap_grow, cfg_heap_max_kb, cfg_editor_reserve,
+    cfg_run_boot_py, cfg_pause_net_scan.
+
+    heap_free counts free blocks in the areas that exist now; heap_can_grow is
+    what the heap may still add on top (gc.mem_free() reports the two summed)."""
+
+# === OLED Display Functions ===
+
+def oled_print(*values: object, sep: str = ' ', end: str = '', size: int = -1) -> None:
+    """Display values on the OLED, joined like print()
+
+    sep, end and size are keyword-only (oled_print(text, size) with exactly two
+    positional arguments and an int second one is also accepted).
+    size -1 = the default from oled_set_text_size() (2 unless changed);
+    0 = small scrolling multi-line text; 1/2 clear the panel and print centered.
+    Does nothing if no OLED is connected.
+    """
+
+def oled_clear(show: bool = True, /) -> None:
+    """Clear OLED display; oled_clear(False) clears the buffer without pushing it to the panel"""
 
 def oled_show() -> None:
     """Refresh OLED display"""
-    ...
 
 def oled_connect() -> None:
     """Connect I2C lines to OLED"""
-    ...
 
 def oled_disconnect() -> None:
     """Disconnect I2C lines from OLED"""
-    ...
 
-def oled_set_text_size(size: int) -> bool:
+def oled_set_text_size(size: int, /) -> bool:
     """Set the default text size for oled_print()
-    
+
     Args:
         size: Text size (0=small multiline scrolling, 1=normal, 2=large centered)
-        
+
     Returns:
         True if successful, False if invalid size
     """
-    ...
 
 def oled_get_text_size() -> int:
     """Get the current default text size
-    
+
     Returns:
         Current default text size (0-2)
     """
-    ...
 
-def oled_copy_print(enable: bool) -> None:
+def oled_copy_print(enable: bool, /) -> None:
     """Enable/disable copying MicroPython print() output to OLED
-    
+
     When enabled, all print() statements will also appear on the OLED
     in small scrolling text mode.
-    
+
     Args:
         enable: True to enable copy mode, False to disable
     """
-    ...
 
 def oled_get_fonts() -> list[str]:
     """Get list of available font families
-    
+
     Returns:
         List of font family names that can be used with oled_set_font()
     """
-    ...
 
-def oled_set_font(font_name: str) -> bool:
+def oled_set_font(name: str, /) -> bool:
     """Set the current font family
-    
+
     Args:
-        font_name: Name of font family (e.g., "Eurostile", "Jokerman", "Comic Sans")
-        
+        name: Font name, long or short, matched ignoring case, spaces, '_' and '-'
+              (e.g., "Eurostile", "Jokerman", "Comic Sans")
+
     Returns:
         True if font was set successfully, False if font not found
     """
-    ...
 
 def oled_get_current_font() -> str:
     """Get the name of the currently active font
-    
-    Returns:
-        Current font family name
-    """
-    ...
 
-def oled_load_bitmap(filepath: str) -> bool:
+    Returns:
+        Current font family name. Empty string if no OLED is connected.
+    """
+
+def oled_load_bitmap(filepath: str, /) -> bool:
     """Load a bitmap file into the internal bitmap buffer
-    
+
     Supports raw bitmap files and custom format with header.
     Common sizes: 128x32 (512 bytes), 128x64 (1024 bytes)
-    
+
     Args:
         filepath: Path to bitmap file
-        
+
     Returns:
         True if loaded successfully, False on error
     """
-    ...
 
-def oled_display_bitmap(x: int, y: int, width: int, height: int, data: Optional[bytes] = None) -> bool:
-    """Display a bitmap on the OLED
-    
+def oled_display_bitmap(x: int, y: int, width: int, height: int,
+                        data: Optional[Union[bytes, bytearray, memoryview]] = None, /) -> bool:
+    """Display a bitmap on the OLED (draws over the framebuffer, then shows it)
+
     If data is provided, displays that bitmap directly.
-    If data is None, displays the previously loaded bitmap from oled_load_bitmap().
-    
+    If data is None or empty, displays the bitmap loaded by oled_load_bitmap()
+    (width and height are then ignored).
+
     Args:
         x: X position on display
         y: Y position on display
-        width: Bitmap width in pixels (ignored if using loaded bitmap)
-        height: Bitmap height in pixels (ignored if using loaded bitmap)
-        data: Optional bitmap data as bytes (1 bit per pixel, packed)
-        
-    Returns:
-        True if displayed successfully, False on error
-    """
-    ...
+        width: Bitmap width in pixels, 1-2048
+        height: Bitmap height in pixels, 1-2048
+        data: Any readable buffer in Adafruit drawBitmap layout: row-major,
+              MSB-first, (width+7)//8 bytes per row (not the page format of
+              oled_get_framebuffer()); at least ((width+7)//8)*height bytes
 
-def oled_show_bitmap_file(filepath: str, x: int, y: int) -> bool:
+    Returns:
+        True if displayed, False on a size error, nothing loaded, or no OLED
+    """
+
+def oled_show_bitmap_file(filepath: str, x: int, y: int, /) -> bool:
     """Load and display a bitmap file in one call
-    
+
     Convenience function that combines oled_load_bitmap() and oled_display_bitmap().
-    
+
     Args:
         filepath: Path to bitmap file
         x: X position on display
         y: Y position on display
-        
+
     Returns:
         True if successful, False on error
     """
-    ...
 
-def oled_get_framebuffer() -> bytes:
+def oled_get_framebuffer() -> Optional[bytes]:
     """Get the current OLED framebuffer as bytes
-    
+
     Returns a copy of the framebuffer that can be modified and
     written back with oled_set_framebuffer().
-    
-    Returns:
-        Framebuffer data as bytes (1 bit per pixel, packed)
-        Size depends on display: 128x32 = 512 bytes, 128x64 = 1024 bytes
-    """
-    ...
 
-def oled_set_framebuffer(data: Union[bytes, bytearray]) -> bool:
-    """Set the entire OLED framebuffer from bytes
-    
-    Allows direct manipulation of the display buffer.
-    Data must be the correct size for the display.
-    
-    Args:
-        data: Framebuffer data (1 bit per pixel, packed)
-              Must be 512 bytes for 128x32 or 1024 bytes for 128x64
-        
     Returns:
-        True if successful, False if wrong size
+        Framebuffer data (SSD1306 page format), width*height//8 bytes,
+        or None if no OLED is connected
     """
-    ...
+
+def oled_set_framebuffer(data: Union[bytes, bytearray, memoryview], /) -> bool:
+    """Set the entire OLED framebuffer and push it to the panel immediately
+
+    Args:
+        data: Any readable buffer (bytes, bytearray, memoryview, array),
+              exactly width*height//8 bytes for the configured display
+
+    Returns:
+        True if successful, False on wrong size or no OLED connected
+    """
 
 def oled_get_framebuffer_size() -> tuple[int, int, int]:
     """Get the framebuffer dimensions
-    
-    Returns:
-        Tuple of (width, height, buffer_size_in_bytes)
-    """
-    ...
 
-def oled_set_pixel(x: int, y: int, color: int) -> bool:
+    Returns:
+        Tuple of (width, height, buffer_size_in_bytes); (0, 0, 0) if no OLED is connected
+    """
+
+def oled_set_pixel(x: int, y: int, color: int, /) -> bool:
     """Set a single pixel on the OLED
-    
+
     Note: Call oled_show() to make the change visible.
-    
+
     Args:
         x: X coordinate (0 to width-1)
         y: Y coordinate (0 to height-1)
         color: Pixel color (0=black/off, 1=white/on)
-        
+
     Returns:
         True if successful, False if OLED not connected
     """
-    ...
 
-def oled_get_pixel(x: int, y: int) -> int:
+def oled_get_pixel(x: int, y: int, /) -> int:
     """Get the value of a single pixel
-    
+
     Args:
         x: X coordinate (0 to width-1)
         y: Y coordinate (0 to height-1)
-        
+
     Returns:
         Pixel color (0=black/off, 1=white/on, -1=error)
     """
-    ...
 
-# ============================================================================
-# OLED GUI (retained screens)
-# ============================================================================
+# === OLED GUI (retained screens) ===
 
 def oled_screen() -> int:
     """Create a new retained screen; returns a screen handle (>=1) or 0."""
-    ...
-def oled_screen_free(screen: int) -> None: ...
-def oled_screen_clear(screen: int) -> None: ...
-def oled_screen_show(screen: int, persist: bool = False) -> bool:
+def oled_screen_free(screen: int, /) -> None: ...
+def oled_screen_clear(screen: int, /) -> None: ...
+def oled_screen_show(screen: int, persist: bool = False, /) -> bool:
     """Make the screen the active display (starts live rendering).
 
-    persist=True registers it as the idle display (takes the boot logo's place,
-    steps aside for other content, and survives the script). persist=False
+    oled_screen_show(screen, True) registers it as the idle display (takes the boot logo's place,
+    steps aside for other content, and survives the script). persist False
     (default) is a one-shot foreground show."""
-    ...
 def oled_screen_hide() -> None: ...
 def oled_screen_reset() -> None:
     """Free every retained screen and blank the panel (call at script start to discard prior screens)."""
-    ...
-def oled_add_text(screen: int, text: str, x: int = 0, y: int = 0, font: str = "Pragmatism",
+def oled_add_text(screen: int, text: str, x: int = 0, y: int = 0, font: Optional[str] = None,
                   size: int = 8, halign: int = -1, valign: int = -1, z: int = 0) -> int:
-    """Add a text element. text may contain {token} templates. Returns an element handle."""
-    ...
+    """Add a text element. text may contain {token} templates. Takes keywords.
+
+    font None = "Pragmatism". halign/valign: 0/1/2 = left|top/center|middle/right|bottom,
+    3 = free; only applied when both are >= 0. Returns element handle or -1
+    (bad screen, or the screen already has 16 elements)."""
 def oled_add_shape(screen: int, kind: int = 1, x: int = 0, y: int = 0, w: int = 0, h: int = 0,
                    filled: int = 0, z: int = 0) -> int:
-    """Add a shape (0=line, 1=rect outline, 2=filled rect). Returns an element handle."""
-    ...
-def oled_set(elem: int, prop: str, value: Union[int, str]) -> bool:
-    """Set an element property: text/font (str) or x/y/w/h/z/size/visible/anchor/halign/valign/shape/filled (int)."""
-    ...
-def oled_set_var(name: str, value: Union[int, float, str]) -> None:
+    """Add a shape. Takes keywords. kind 0=line (x,y)->(x+w,y+h), 1=outline, 2=filled rect;
+    filled has no visible effect - use kind=2. Returns element handle or -1."""
+def oled_set(elem: int, prop: str, value: Union[int, str], /) -> bool:
+    """Set an element property: text/font (str) or x/y/w/h/z/size/visible/anchor/halign/valign/shape/filled/box (int). Returns False for an unknown prop or wrong value type."""
+def oled_set_var(name: str, value: Union[int, float, str], /) -> None:
     """Push a live value into the variable registry, referenced as {name} in text templates."""
-    ...
-def oled_screen_save(screen: int, name: str) -> bool:
+def oled_screen_save(screen: int, name: str, /) -> bool:
     """Save the screen to /screens/<name>.json."""
-    ...
-def oled_screen_load(name: str) -> int:
+def oled_screen_load(name: str, /) -> int:
     """Load /screens/<name>.json into a new screen; returns its handle or 0."""
-    ...
-
-ALIGN_LEFT: int
-ALIGN_CENTER: int
-ALIGN_RIGHT: int
-ALIGN_TOP: int
-ALIGN_MIDDLE: int
-ALIGN_BOTTOM: int
-SHAPE_LINE: int
-SHAPE_RECT: int
-SHAPE_FILLED_RECT: int
 
 # NOTE: The object-oriented OLED layout API (Screen, Text, Shape, Line, Rect,
-# load_screen) is NOT part of the native `jumperless` module - it is pure-Python
-# and lives in `oledgui.py`, built on top of the flat oled_screen()/oled_add_*()
-# functions above. Import it explicitly:  from oledgui import Screen, Text, ...
+# load_screen) and its ALIGN_* / SHAPE_* constants are NOT part of the native
+# `jumperless` module - it is pure-Python and lives in `oledgui.py`, built on
+# top of the flat oled_screen()/oled_add_*() functions above. Import it
+# explicitly:  from oledgui import Screen, Text, ALIGN_CENTER, ...
 # (Declaring those classes here shadowed the real oledgui ones with a less
 # precise signature, so `scr.add(Text(...))` was typed as `Text | Shape`.)
 
-# ============================================================================
-# Probe Functions
-# ============================================================================
+# === Probe Functions ===
 
-def probe_read(blocking: bool = True) -> ProbePad:
+def probe_read(blocking: bool = True, /) -> ProbePad:
     """Read probe pad (default: blocking until touched)"""
-    ...
 
-def read_probe(blocking: bool = True) -> ProbePad:
-    """Alias for probe_read()"""
-    ...
+read_probe = probe_read
 
 def probe_read_blocking() -> ProbePad:
     """Wait for probe touch (explicit blocking)"""
-    ...
 
 def probe_read_nonblocking() -> ProbePad:
     """Check probe immediately (returns NO_PAD if not touched)"""
-    ...
 
-def probe_wait() -> ProbePad:
-    """Alias for probe_read_blocking()"""
-    ...
+probe_wait = probe_read_blocking
+wait_probe = probe_read_blocking
+probe_touch = probe_read_blocking
+wait_touch = probe_read_blocking
 
-def wait_probe() -> ProbePad:
-    """Alias for probe_read_blocking()"""
-    ...
+def probe_tap(node: NodeRef, /) -> None:
+    """Simulate tapping the probe on a node (int, str or Node); node <= 0 cancels"""
 
-def probe_touch() -> ProbePad:
-    """Alias for probe_read_blocking()"""
-    ...
+# === Probe Button Functions ===
 
-def wait_touch() -> ProbePad:
-    """Alias for probe_read_blocking()"""
-    ...
-
-def probe_tap(node: NodeRef) -> None:
-    """Simulate tapping probe on a node"""
-    ...
-
-# ============================================================================
-# Probe Button Functions
-# ============================================================================
-
-def get_button(blocking: bool = True) -> ProbeButton:
+def get_button(blocking: bool = True, consume: bool = False, /) -> ProbeButton:
     """Get probe button state (default: blocking until pressed)"""
-    ...
 
-def probe_button(blocking: bool = True) -> ProbeButton:
-    """Alias for get_button()"""
-    ...
+probe_button = get_button
 
-def probe_button_blocking() -> ProbeButton:
-    """Wait for button press (explicit blocking)"""
-    ...
+def probe_button_blocking(consume: bool = False, /) -> ProbeButton:
+    """Wait for button press (explicit blocking); returns BUTTON_CONNECT or BUTTON_REMOVE"""
 
-def probe_button_nonblocking() -> ProbeButton:
-    """Check button immediately"""
-    ...
+def probe_button_nonblocking(consume: bool = False, /) -> ProbeButton:
+    """Check button immediately (BUTTON_NONE when nothing is pressed)"""
 
-def button_read(blocking: bool = True) -> ProbeButton:
-    """Alias for get_button()"""
-    ...
-
-def read_button(blocking: bool = True) -> ProbeButton:
-    """Alias for get_button()"""
-    ...
+button_read = get_button
+read_button = get_button
 
 def check_button() -> ProbeButton:
     """Alias for probe_button_nonblocking()"""
-    ...
 
 def button_check() -> ProbeButton:
     """Alias for probe_button_nonblocking()"""
-    ...
 
-# ============================================================================
-# Probe Switch Functions  
-# ============================================================================
+# === Probe Switch Functions ===
 
 def get_switch_position() -> int:
     """Get current probe switch position
-    
+
     Returns:
         0 (SWITCH_MEASURE): Probe in measure mode
         1 (SWITCH_SELECT): Probe in select mode
         -1 (SWITCH_UNKNOWN): Position unknown
-    
+
     Example:
         if get_switch_position() == SWITCH_MEASURE:
-            voltage = measureMode()
+            voltage = adc_get(7)
     """
-    ...
 
-def set_switch_position(position: int) -> None:
+def set_switch_position(position: int, /) -> None:
     """Manually set probe switch position
-    
+
     Args:
         position: 0 (SWITCH_MEASURE), 1 (SWITCH_SELECT), or -1 (SWITCH_UNKNOWN)
     """
-    ...
 
 def check_switch_position() -> int:
     """Check probe switch position via current sensing and update state
-    
+
     Uses hysteresis thresholds to prevent oscillation between modes.
-    
+
     Returns:
         Updated switch position (0, 1, or -1)
-    
+
     Example:
         position = check_switch_position()
         if position == SWITCH_SELECT:
-            pad = probe_read(blocking=False)
+            pad = probe_read(False)
     """
-    ...
 
-# ============================================================================
-# Clickwheel Functions
-# ============================================================================
+def probe_autoconnect(enable: bool = ..., /) -> bool:
+    """With no argument, query; True/False sets it until reboot. Returns the new state."""
 
-def clickwheel_up(clicks: int = 1) -> None:
-    """Scroll clickwheel up"""
-    ...
+# === Clickwheel Functions ===
 
-def clickwheel_down(clicks: int = 1) -> None:
-    """Scroll clickwheel down"""
-    ...
+def clickwheel_up(clicks: int = 1, /) -> None:
+    """Inject one UP event into the firmware UI (clicks is accepted but ignored)"""
+
+def clickwheel_down(clicks: int = 1, /) -> None:
+    """Inject one DOWN event into the firmware UI (clicks is accepted but ignored)"""
 
 def clickwheel_press() -> None:
     """Press clickwheel button"""
-    ...
 
 def clickwheel_get_position() -> int:
     """Get raw clickwheel position counter
-    
+
     Returns:
         Current position value (accumulates as you turn)
-    
+
     Example:
         pos = clickwheel_get_position()
         print(f"Position: {pos}")
     """
-    ...
 
 def clickwheel_reset_position() -> None:
     """Reset clickwheel position counter to 0"""
-    ...
 
-def clickwheel_get_direction(consume: bool = True) -> int:
+def clickwheel_get_direction(consume: bool = True, /) -> int:
     """Get clickwheel direction event
-    
+
     Args:
         consume: If True (default), clears direction after reading (one-shot).
                  If False, direction persists until consumed.
-    
+
     Returns:
         0 (CLICKWHEEL_NONE), 1 (CLICKWHEEL_UP), or 2 (CLICKWHEEL_DOWN)
-    
+
     Note: Direction persists until consumed, so you won't miss turn events
-    
+
     Example:
         direction = clickwheel_get_direction()
         if direction == CLICKWHEEL_UP:
             value += 1
     """
-    ...
 
 def clickwheel_get_button() -> int:
     """Get clickwheel button state
-    
+
     Returns:
         0 (CLICKWHEEL_IDLE), 1 (CLICKWHEEL_PRESSED), 2 (CLICKWHEEL_HELD),
-        or 3 (CLICKWHEEL_RELEASED)
+        or 3 (CLICKWHEEL_RELEASED); may also return 5 (long hold) or 6
+        (medium hold), which have no named constants. A ~3 s hold interrupts a
+        running script.
 
     Never returns 4 (CLICKWHEEL_DOUBLECLICKED): as of 2026-08-22 the encoder
     has no double-click gesture at all. Two fast presses are two ordinary
     PRESSED/RELEASED clicks. The constant remains defined for compatibility.
     """
-    ...
 
 def clickwheel_is_initialized() -> bool:
     """Check if clickwheel hardware is initialized and ready"""
-    ...
 
-# ============================================================================
-# Service Management Functions
-# ============================================================================
+# === Service Management Functions ===
 
-def force_service(name: str) -> bool:
+def force_service(name: str, /) -> bool:
     """Force immediate execution of a specific system service
-    
+
     Args:
         name: Service name (e.g., "ProbeButton", "Peripherals")
-    
+
     Returns:
         True if service found and executed, False otherwise
-    
+
     Example:
         while True:
             force_service("ProbeButton")  # Ensure button updates
             button = check_button()
             time.sleep(0.001)
     """
-    ...
 
-def force_service_by_index(index: int) -> bool:
+def force_service_by_index(index: int, /) -> bool:
     """Force service execution by index (faster than name lookup)
-    
+
     Args:
         index: Service index from get_service_index()
-    
+
     Returns:
         True if successful, False otherwise
-    
+
     Example:
         btn_idx = get_service_index("ProbeButton")
         while True:
             force_service_by_index(btn_idx)  # Fastest
             button = check_button()
     """
-    ...
 
-def get_service_index(name: str) -> int:
+def get_service_index(name: str, /) -> int:
     """Get service index by name for use with force_service_by_index()
-    
+
     Args:
         name: Service name
-    
+
     Returns:
         Service index (0+), or -1 if not found
-    
+
     Example:
         idx = get_service_index("ProbeButton")
         if idx >= 0:
             force_service_by_index(idx)
     """
-    ...
 
-# ============================================================================
-# Terminal Color Functions
-# ============================================================================
+# === Terminal Color Functions ===
 
-def change_terminal_color(color: int = -1, flush: bool = True) -> None:
+def change_terminal_color(color: int = -1, flush: bool = True, /) -> None:
     """Set terminal color by 256-color palette index
-    
+
     Args:
         color: Color index (0-255), or -1 for default
         flush: Flush output immediately (default: True)
-    
+
     Example:
         change_terminal_color(196)  # Bright red
         print("This is in red")
         change_terminal_color(-1)   # Reset to default
     """
-    ...
 
-def cycle_term_color(reset: bool = False, step: float = 100.0, flush: bool = True) -> None:
+def cycle_term_color(reset: bool = False, step: float = 100.0, flush: bool = True, /) -> None:
     """Cycle through terminal colors
-    
+
     Args:
         reset: If True, reset to start of color sequence
-        step: Color increment step (default: 100.0)
+        step: Color increment step; omitted or >= 80 keeps the previous step (5.0 initially)
         flush: Flush output immediately (default: True)
-    
+
     Example:
-        cycle_term_color(reset=True)   # Start fresh
+        cycle_term_color(True)         # Start fresh
         for i in range(10):
             cycle_term_color()         # Next color
             print(f"Line {i}")
     """
-    ...
 
-# ============================================================================
-# Filesystem Functions
-# ============================================================================
+# === Filesystem Functions ===
 
-def fs_exists(path: str) -> bool:
+def fs_exists(path: str, /) -> bool:
     """Check if file/directory exists"""
-    ...
 
-def fs_listdir(path: str) -> List[str]:
-    """List directory contents"""
-    ...
+def fs_listdir(path: str, /) -> List[str]:
+    """Entries; directories end in '/', names starting with '.' are skipped. OSError if path is missing. Truncated past ~2 KB of names (768 B on OG)."""
 
-def fs_read(path: str) -> str:
-    """Read file contents"""
-    ...
+def fs_read(path: str, /) -> Optional[str]:
+    """First 4095 bytes (1023 on OG) as str, stopping at the first NUL, or None if unreadable"""
 
-def fs_write(path: str, content: str) -> bool:
-    """Write file contents"""
-    ...
+def fs_write(path: str, content: Union[str, bytes], /) -> bool:
+    """Write (overwrite/create) the whole file. False while a USB host has the drive mounted."""
 
 def fs_cwd() -> str:
-    """Get current working directory"""
-    ...
+    """Always returns '/'; does not follow os.chdir()."""
 
-# ============================================================================
-# Overlay Functions
-# ============================================================================
+# === Overlay Functions ===
+# V5 only - on the OG, overlays are stored (1 slot) but never drawn.
 
-def overlay_set(name: str, x: int, y: int, width: int, height: int, colors: list[int]) -> int:
-    """Create/update a named overlay block at (x, y) from a list of packed 0xRRGGBB colors"""
-    ...
+def overlay_set(name: str, x: int, y: int, height: int, width: int,
+                colors: Union[list, tuple], /) -> int:
+    """x = column 1-30, y = row 1-10, height = rows, width = columns; colors 0xRRGGBB row-major (0 = transparent). Returns slot index or -1."""
 
-def overlay_clear(name: str) -> None:
-    """Clear a named overlay"""
-    ...
+def overlay_clear(name: str, /) -> int:
+    """Clear a named overlay. Returns 1 if it was removed, 0 if not found."""
 
 def overlay_clear_all() -> None:
     """Clear all overlays"""
-    ...
 
-def overlay_set_pixel(x: int, y: int, color: int) -> None:
-    """Set overlay pixel at (x, y) to a packed 0xRRGGBB color"""
-    ...
+def overlay_set_pixel(x: int, y: int, color: int, /) -> None:
+    """Set one LED: x = column 1-30, y = row 1-10, color 0xRRGGBB (0 = transparent). Uses the '_DIRECT_PIXELS_' overlay."""
 
 def overlay_count() -> int:
-    """Return number of active overlays"""
-    ...
+    """Return number of active overlays (including firmware ones such as _PARTS_ and _DIRECT_PIXELS_)"""
 
-def overlay_shift(dx: int = 0, dy: int = 0) -> None:
-    """Shift overlay position"""
-    ...
+def overlay_shift(name: str, dx: int, dy: int, /) -> int:
+    """Move a named overlay by dx columns and dy rows (wraps). Returns 1 if moved, 0 if not found."""
 
-def overlay_place(netNum: int, x: int, y: int) -> None:
-    """Place overlay for net at (x, y)"""
-    ...
+def overlay_place(name: str, x: int, y: int, /) -> int:
+    """Move a named overlay so its top-left is at column x, row y. Returns 1 if moved, 0 if not found."""
 
 def overlay_serialize() -> str:
-    """Serialize overlays to YAML string"""
-    ...
+    """Return the overlays as a JSON fragment '  "overlays": [...]' (wrap in '{' '}' before json.loads); truncated at 4095 chars (255 on OG)."""
 
-# ============================================================================
-# Status/Debug Functions
-# ============================================================================
+# === Status/Debug Functions ===
 
 def print_bridges() -> None:
     """Print all active bridges"""
-    ...
 
 def print_paths() -> None:
     """Print resolved paths"""
-    ...
 
 def print_crossbars() -> None:
     """Print raw crossbar state"""
-    ...
 
 def print_nets() -> None:
     """Print current nets"""
-    ...
 
 def print_chip_status() -> None:
     """Print CH446Q chip status"""
-    ...
 
-# ============================================================================
-# Miscellaneous Functions
-# ============================================================================
+# === Miscellaneous Functions ===
 
 def arduino_reset() -> None:
     """Reset the Arduino Nano"""
-    ...
 
-def pause_core2(pause: bool) -> None:
-    """Pause/resume core2 processing"""
-    ...
+def pause_core2(pause: Union[bool, int, str], /) -> None:
+    """Pause/resume core2 processing: bool, int (non-zero pauses) or str ('true','1','on','yes' pause)"""
 
-def run_app(appName: str) -> None:
+def run_app(appName: str, /) -> None:
     """Launch a built-in app"""
-    ...
 
-def send_raw(chip: Union[int, str], x: int, y: int, setOrClear: int = 1) -> None:
+def send_raw(chip: Union[int, str], x: int, y: int, setOrClear: int = 1, /) -> None:
     """Send raw data to crossbar chip"""
-    ...
 
-def change_terminal_color(color: int = -1, flush: bool = True) -> None:
-    """Change terminal color"""
-    ...
+# === Help Functions ===
 
-def cycle_term_color(reset: bool = False, step: float = 100.0, flush: bool = True) -> None:
-    """Cycle through terminal colors"""
-    ...
-
-# ============================================================================
-# Help Functions
-# ============================================================================
-
-def help(section: Optional[str] = None) -> None:
+def help(section: str = ..., /) -> None:
     """Display help for all functions or a specific section
-    
-    Sections: DAC, ADC, GPIO, PWM, WAVEGEN, INA, NODES, NETS, SLOTS, 
-              OLED, PROBE, STATUS, FILESYSTEM, MISC, EXAMPLES
+
+    Sections: ALL, DAC, ADC, GPIO, PWM, WAVEGEN, INA, NODES, NETS, SLOTS,
+              OLED, PROBE, CLICKWHEEL (ENCODER), STATUS, FILESYSTEM, MISC, EXAMPLES
     """
-    ...
 
 def nodes_help() -> None:
     """Display detailed node reference"""
-    ...
 
-# ============================================================================
-# GPIO State Constants
-# ============================================================================
+# === GPIO State Constants ===
 
 HIGH: GPIOState
 LOW: GPIOState
 FLOATING: GPIOState
 
-# ============================================================================
-# GPIO Direction Constants
-# ============================================================================
+# === GPIO Direction Constants ===
 
 INPUT: GPIODirection
 OUTPUT: GPIODirection
 
-# ============================================================================
-# Node Constants - Power Rails
-# ============================================================================
+# === Node Constants - Power Rails ===
 
 TOP_RAIL: Node
 T_RAIL: Node
@@ -6457,18 +7195,14 @@ BOT_RAIL: Node
 B_RAIL: Node
 GND: Node
 
-# ============================================================================
-# Node Constants - DACs
-# ============================================================================
+# === Node Constants - DACs ===
 
 DAC0: Node
 DAC_0: Node
 DAC1: Node
 DAC_1: Node
 
-# ============================================================================
-# Node Constants - ADCs
-# ============================================================================
+# === Node Constants - ADCs ===
 
 ADC0: Node
 ADC1: Node
@@ -6477,9 +7211,7 @@ ADC3: Node
 ADC4: Node
 ADC7: Node
 
-# ============================================================================
-# Node Constants - Current Sense
-# ============================================================================
+# === Node Constants - Current Sense ===
 
 ISENSE_PLUS: Node
 ISENSE_P: Node
@@ -6492,27 +7224,21 @@ I_N: Node
 CURRENT_SENSE_N: Node
 CURRENT_SENSE_MINUS: Node
 
-# ============================================================================
-# Node Constants - Buffer
-# ============================================================================
+# === Node Constants - Buffer ===
 
 BUFFER_IN: Node
 BUF_IN: Node
 BUFFER_OUT: Node
 BUF_OUT: Node
 
-# ============================================================================
-# Node Constants - UART
-# ============================================================================
+# === Node Constants - UART ===
 
 UART_TX: Node
 TX: Node
 UART_RX: Node
 RX: Node
 
-# ============================================================================
-# Node Constants - Arduino Nano Digital Pins
-# ============================================================================
+# === Node Constants - Arduino Nano Digital Pins ===
 
 D0: Node
 D1: Node
@@ -6544,9 +7270,7 @@ NANO_D11: Node
 NANO_D12: Node
 NANO_D13: Node
 
-# ============================================================================
-# Node Constants - Arduino Nano Analog Pins
-# ============================================================================
+# === Node Constants - Arduino Nano Analog Pins ===
 
 A0: Node
 A1: Node
@@ -6566,9 +7290,7 @@ NANO_A5: Node
 NANO_A6: Node
 NANO_A7: Node
 
-# ============================================================================
-# Node Constants - GPIO Pins
-# ============================================================================
+# === Node Constants - GPIO Pins ===
 
 GPIO_1: Node
 GPIO_2: Node
@@ -6597,9 +7319,7 @@ GPIO_25: Node
 GPIO_26: Node
 GPIO_27: Node
 
-# ============================================================================
-# Waveform Constants
-# ============================================================================
+# === Waveform Constants ===
 
 SINE: int
 TRIANGLE: int
@@ -6608,9 +7328,7 @@ SQUARE: int
 RAMP: int
 ARBITRARY: int
 
-# ============================================================================
-# Probe Button Constants
-# ============================================================================
+# === Probe Button Constants ===
 
 BUTTON_NONE: ProbeButton
 BUTTON_CONNECT: ProbeButton
@@ -6618,9 +7336,7 @@ BUTTON_REMOVE: ProbeButton
 CONNECT_BUTTON: ProbeButton
 REMOVE_BUTTON: ProbeButton
 
-# ============================================================================
-# Probe Switch Position Constants
-# ============================================================================
+# === Probe Switch Position Constants ===
 
 SWITCH_MEASURE: int
 """Probe switch in measure mode (0)"""
@@ -6631,9 +7347,7 @@ SWITCH_SELECT: int
 SWITCH_UNKNOWN: int
 """Probe switch position unknown (-1)"""
 
-# ============================================================================
-# Clickwheel Constants
-# ============================================================================
+# === Clickwheel Constants ===
 
 CLICKWHEEL_NONE: int
 """No clickwheel movement (0)"""
@@ -6666,9 +7380,7 @@ so existing scripts still import, and so the numbering of the other states is
 unchanged.
 """
 
-# ============================================================================
-# Probe Pad Constants
-# ============================================================================
+# === Probe Pad Constants ===
 
 NO_PAD: ProbePad
 LOGO_PAD_TOP: ProbePad
@@ -6691,9 +7403,7 @@ GND_1_PAD: ProbePad
 NANO_GND_0: ProbePad
 GND_0_PAD: ProbePad
 NANO_3V3: ProbePad
-VIN_3V3_PAD: ProbePad
 NANO_5V: ProbePad
-VIN_5V_PAD: ProbePad
 
 # Nano digital pin pad constants
 D0_PAD: ProbePad
@@ -6734,21 +7444,47 @@ BOT_RAIL_GND: ProbePad
 BOTTOM_GND_PAD: ProbePad
 BOT_GND_PAD: ProbePad
 
-# ============================================================================
-# JFS Filesystem Module
-# ============================================================================
+# === Fake GPIO ===
+
+FAKE_GPIO_INPUT: int
+"""0"""
+FAKE_GPIO_OUTPUT: int
+"""1"""
+
+class FakeGpioPin:
+    """machine.Pin-like GPIO on a breadboard row. Positional only.
+
+    INPUT: a3/a4 = threshold_high/threshold_low, node a row 1-60 read through a free ADC.
+    OUTPUT (default): a3/a4 = v_high/v_low; outputs are disabled in firmware, so an
+    output pin does nothing."""
+    def __init__(self, node: Union[int, Node], mode: int = 1, a3: Union[float, Node] = ...,
+                 a4: Union[float, Node] = ..., threshold_high: float = 2.0,
+                 threshold_low: float = 0.8, /) -> None: ...
+    def value(self, val: int = ..., /) -> Optional[int]:
+        """Read: 1/0 for an input, -1 if the node has no fake GPIO. Write: no effect."""
+    def on(self) -> None: ...
+    def off(self) -> None: ...
+    def toggle(self) -> None: ...
+
+class FakeGpioDisconnect:
+    """Context manager taking two nodes. Currently a no-op: nothing is disconnected."""
+    def __init__(self, node1: Union[int, Node], node2: Union[int, Node], /) -> None: ...
+    def __enter__(self) -> 'FakeGpioDisconnect': ...
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None: ...
+
+# === JFS Filesystem Module ===
 
 class JFSFile:
     """JFS file object"""
-    def read(self, size: int = -1) -> Union[str, bytes]: ...
-    def write(self, data: Union[str, bytes]) -> int: ...
+    def read(self, size: int = -1, /) -> Union[str, bytes]: ...
+    def write(self, data: Union[str, bytes, bytearray, memoryview], /) -> int: ...
     def print(self, *args) -> int: ...
-    def seek(self, position: int, whence: int = 0) -> bool: ...
+    def seek(self, position: int, whence: int = 0, /) -> bool: ...
     def tell(self) -> int: ...
     def position(self) -> int: ...
     def size(self) -> int: ...
     def available(self) -> int: ...
-    def name(self) -> str: ...
+    def name(self) -> Optional[str]: ...
     def close(self) -> None: ...
     def flush(self) -> None: ...
     def __enter__(self) -> 'JFSFile': ...
@@ -6756,80 +7492,64 @@ class JFSFile:
 
 class JFSModule:
     """Jumperless Filesystem Module"""
-    
+
     SEEK_SET: int
     SEEK_CUR: int
     SEEK_END: int
-    
-    def open(self, path: str, mode: str = 'r') -> JFSFile:
-        """Open a file (modes: 'r', 'w', 'a', 'rb', 'wb', 'ab')"""
-        ...
-    
-    def read(self, file: JFSFile, size: int = 1024) -> str:
-        """Read from file"""
-        ...
-    
-    def write(self, file: JFSFile, data: str) -> None:
+
+    def open(self, path: str, mode: str = 'r', /) -> JFSFile:
+        """Open a file. Modes r, w, a, r+, w+, a+, optionally with 'b'. At most 8 open at once."""
+
+    def read(self, file: JFSFile, size: int = 1024, /) -> str:
+        """Always returns str (use f.read() for bytes). size<0 reads the rest."""
+
+    def write(self, file: JFSFile, data: Union[str, bytes], /) -> None:
         """Write to file"""
-        ...
-    
-    def close(self, file: JFSFile) -> None:
+
+    def close(self, file: JFSFile, /) -> None:
         """Close file"""
-        ...
-    
-    def seek(self, file: JFSFile, position: int, whence: int = 0) -> bool:
+
+    def seek(self, file: JFSFile, position: int, whence: int = 0, /) -> bool:
         """Seek in file"""
-        ...
-    
-    def tell(self, file: JFSFile) -> int:
+
+    def tell(self, file: JFSFile, /) -> int:
         """Get file position"""
-        ...
-    
-    def size(self, file: JFSFile) -> int:
+
+    def size(self, file: JFSFile, /) -> int:
         """Get file size"""
-        ...
-    
-    def available(self, file: JFSFile) -> int:
+
+    def available(self, file: JFSFile, /) -> int:
         """Get bytes available"""
-        ...
-    
-    def exists(self, path: str) -> bool:
+
+    def exists(self, path: str, /) -> bool:
         """Check if path exists"""
-        ...
-    
-    def listdir(self, path: str) -> List[str]:
+
+    def listdir(self, path: str, /) -> List[str]:
         """List directory contents"""
-        ...
-    
-    def mkdir(self, path: str) -> None:
+
+    def mkdir(self, path: str, /) -> None:
         """Create directory"""
-        ...
-    
-    def rmdir(self, path: str) -> None:
+
+    def rmdir(self, path: str, /) -> None:
         """Remove directory"""
-        ...
-    
-    def remove(self, path: str) -> None:
+
+    def remove(self, path: str, /) -> None:
         """Remove file"""
-        ...
-    
-    def rename(self, from_path: str, to_path: str) -> None:
+
+    def rename(self, from_path: str, to_path: str, /) -> None:
         """Rename/move file"""
-        ...
-    
-    def stat(self, path: str) -> Tuple[int, ...]:
+
+    def stat(self, path: str, /) -> Tuple[int, ...]:
         """Get file/directory status"""
-        ...
-    
+
     def info(self) -> Tuple[int, int, int]:
         """Get filesystem info (total, used, free)"""
-        ...
 
 jfs: JFSModule
 
 )===";
-const uint32_t JUMPERLESS_STUB_PYI_HASHES[14] = { 0xCDF87BB7, 0x84364A5A, 0x3AC5793C, 0x47F6426E, 0xA2CF37F7, 0xB0DAF75F, 0x1DB092B8, 0x77D4B7CA, 0x81BD6C21, 0xB35468E2, 0x591678B8, 0x05D64A8B, 0x34AD1B61, 0x2E64EB37 };
-const int JUMPERLESS_STUB_PYI_HASH_COUNT = 14;
+const uint32_t JUMPERLESS_STUB_PYI_HASHES[17] = { 0xA1C3BE60, 0x9E27DEE2, 0x0B0E2D56, 0xCDF87BB7, 0x84364A5A, 0x3AC5793C, 0x47F6426E, 0xA2CF37F7, 0xB0DAF75F, 0x1DB092B8, 0x77D4B7CA, 0x81BD6C21, 0xB35468E2, 0x591678B8, 0x05D64A8B, 0x34AD1B61, 0x2E64EB37 };
+const int JUMPERLESS_STUB_PYI_HASH_COUNT = 17;
 #endif
 
 //==============================================================================
@@ -6907,14 +7627,26 @@ const int VIPERIDE_REINIT_PY_HASH_COUNT = 4;
 // #ifdef INCLUDE_GPIO_BASICS
 //     { "/python_scripts/examples/gpio_basics.py", GPIO_BASICS_PY, "gpio_basics.py", GPIO_BASICS_PY_HASHES, GPIO_BASICS_PY_HASH_COUNT },
 // #endif
+// #ifdef INCLUDE_I2C_SCAN
+//     { "/python_scripts/examples/i2c_scan.py", I2C_SCAN_PY, "i2c_scan.py", I2C_SCAN_PY_HASHES, I2C_SCAN_PY_HASH_COUNT },
+// #endif
 // #ifdef INCLUDE_INTERACTION_DEMO
 //     { "/python_scripts/examples/interaction_demo.py", INTERACTION_DEMO_PY, "interaction_demo.py", INTERACTION_DEMO_PY_HASHES, INTERACTION_DEMO_PY_HASH_COUNT },
+// #endif
+// #ifdef INCLUDE_IV_CURVE
+//     { "/python_scripts/examples/iv_curve.py", IV_CURVE_PY, "iv_curve.py", IV_CURVE_PY_HASHES, IV_CURVE_PY_HASH_COUNT },
 // #endif
 // #ifdef INCLUDE_LED_BRIGHTNESS_CONTROL
 //     { "/python_scripts/examples/led_brightness_control.py", LED_BRIGHTNESS_CONTROL_PY, "led_brightness_control.py", LED_BRIGHTNESS_CONTROL_PY_HASHES, LED_BRIGHTNESS_CONTROL_PY_HASH_COUNT },
 // #endif
 // #ifdef INCLUDE_MACHINE_PIN_BASICS
 //     { "/python_scripts/examples/machine_pin_basics.py", MACHINE_PIN_BASICS_PY, "machine_pin_basics.py", MACHINE_PIN_BASICS_PY_HASHES, MACHINE_PIN_BASICS_PY_HASH_COUNT },
+// #endif
+// #ifdef INCLUDE_MEMORY_REPORT
+//     { "/python_scripts/examples/memory_report.py", MEMORY_REPORT_PY, "memory_report.py", MEMORY_REPORT_PY_HASHES, MEMORY_REPORT_PY_HASH_COUNT },
+// #endif
+// #ifdef INCLUDE_NET_REPORT
+//     { "/python_scripts/examples/net_report.py", NET_REPORT_PY, "net_report.py", NET_REPORT_PY_HASHES, NET_REPORT_PY_HASH_COUNT },
 // #endif
 // #ifdef INCLUDE_NODE_CONNECTIONS
 //     { "/python_scripts/examples/node_connections.py", NODE_CONNECTIONS_PY, "node_connections.py", NODE_CONNECTIONS_PY_HASHES, NODE_CONNECTIONS_PY_HASH_COUNT },
@@ -6936,6 +7668,9 @@ const int VIPERIDE_REINIT_PY_HASH_COUNT = 4;
 // #endif
 // #ifdef INCLUDE_OUTPUT_TEST
 //     { "/python_scripts/examples/output_test.py", OUTPUT_TEST_PY, "output_test.py", OUTPUT_TEST_PY_HASHES, OUTPUT_TEST_PY_HASH_COUNT },
+// #endif
+// #ifdef INCLUDE_PART_CHARACTERIZE
+//     { "/python_scripts/examples/part_characterize.py", PART_CHARACTERIZE_PY, "part_characterize.py", PART_CHARACTERIZE_PY_HASHES, PART_CHARACTERIZE_PY_HASH_COUNT },
 // #endif
 // #ifdef INCLUDE_PIN_IRQ_BASICS
 //     { "/python_scripts/examples/pin_irq_basics.py", PIN_IRQ_BASICS_PY, "pin_irq_basics.py", PIN_IRQ_BASICS_PY_HASHES, PIN_IRQ_BASICS_PY_HASH_COUNT },
@@ -6966,6 +7701,9 @@ const int VIPERIDE_REINIT_PY_HASH_COUNT = 4;
 // #endif
 // #ifdef INCLUDE_USB_AUDIO_MIC
 //     { "/python_scripts/examples/usb_audio_mic.py", USB_AUDIO_MIC_PY, "usb_audio_mic.py", USB_AUDIO_MIC_PY_HASHES, USB_AUDIO_MIC_PY_HASH_COUNT },
+// #endif
+// #ifdef INCLUDE_VOLTAGE_LOGGER
+//     { "/python_scripts/examples/voltage_logger.py", VOLTAGE_LOGGER_PY, "voltage_logger.py", VOLTAGE_LOGGER_PY_HASHES, VOLTAGE_LOGGER_PY_HASH_COUNT },
 // #endif
 // #ifdef INCLUDE_VOLTAGE_MONITOR
 //     { "/python_scripts/examples/voltage_monitor.py", VOLTAGE_MONITOR_PY, "voltage_monitor.py", VOLTAGE_MONITOR_PY_HASHES, VOLTAGE_MONITOR_PY_HASH_COUNT },

@@ -63,6 +63,7 @@ static const Category kCategories[] = {
     { "Serial 2",     nullptr, CAT_SECTION, JLSECT_serial_2,    0 },
     { "USB CDC",      nullptr, CAT_SECTION, JLSECT_usb_cdc,     0 },
     { "USB Audio",    nullptr, CAT_SECTION, JLSECT_usb_audio,   0 },
+    { "MicroPython",  nullptr, CAT_SECTION, JLSECT_micropython, 0 },
     { "Debug",        nullptr, CAT_SECTION, JLSECT_debug,       0 },
     { "Calibration",  nullptr, CAT_SECTION, JLSECT_calibration, 0 },
     { "Hardware",     nullptr, CAT_SECTION, JLSECT_hardware,    0 },

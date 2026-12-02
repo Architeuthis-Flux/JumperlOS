@@ -1389,6 +1389,10 @@ static bool pairTapSlot(int adcA) {
     return false;
 }
 
+// Non-zero while MicroPython is executing a script (micropython_embed.c).
+extern "C" volatile int jl_vm_exec_depth;
+extern "C" volatile int jl_pyexec_depth;
+
 void serviceNetVoltageScan(void) {
     // Guide one-shot taps first: they serve even while the scan is disabled
     // or input/menu-paused (see the helper's comment for the gate rationale).
@@ -1417,6 +1421,13 @@ void serviceNetVoltageScan(void) {
     // core 2 iterates as fast as possible for clickwheel responsiveness.
     // Voltages go stale and rebuild within ~100ms of the menu closing.
     if (inClickMenu != 0 || inPadMenu != 0) return;
+
+    // [micropython] pause_net_scan: stand down the same way while a script is
+    // executing, so none of this scan's momentary ADC taps can land inside a
+    // measurement the script is making. One-shot taps a script asks for
+    // itself are served above, before any gate. Off by default.
+    if (jumperlessConfig.micropython.pause_net_scan &&
+        (jl_vm_exec_depth > 0 || jl_pyexec_depth > 0)) return;
 
     // We run OUTSIDE the core_sync/core2busy LED window now (see the call
     // site after core_sync_release() in main.cpp), so gate ourselves:

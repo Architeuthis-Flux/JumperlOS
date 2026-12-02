@@ -456,9 +456,9 @@ struct headerStruct {
   const char* name;
 };
 
-extern struct headerStruct headerMap[30];
+extern const struct headerStruct headerMap[30];
 
-extern int headerMapPrintOrder[30];
+extern const int headerMapPrintOrder[30];
 
 const int bbPixelToNodesMapV5[35][2] = {
 {NANO_D1, 400}, {NANO_D0, 401}, {NANO_RESET_1, 402}, {NANO_GND_1, 403}, {NANO_D2, 404}, {NANO_D3, 405},

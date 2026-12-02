@@ -1779,6 +1779,9 @@ void oled::clearPrintShowRich( const OledTextRow* rows, int rowCount,
                     flowCount++;
         }
         int flowX = anchorX( justify ? OLED_ALIGN_LEFT : row.align, flowW[r] );
+        if ( !justify && row.align == OLED_ALIGN_LEFT && row.leftPad > 0 ) {
+            flowX = row.leftPad;
+        }
 
         int flowDrawn = 0;
         for ( int s = 0; s < n; s++ ) {

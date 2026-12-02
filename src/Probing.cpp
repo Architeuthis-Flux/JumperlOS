@@ -1596,6 +1596,24 @@ void Probing::handleProbeButtonActions( ) {
     // Now consume the button press event (only if not blocked)
     int buttonPress = probeButton.getButtonPress( );
 
+    // Remove while the highlighted GPIO's card still says "options?" opens
+    // that pin's options - the wheel click's twin, for the hand that is
+    // already holding the probe (Kevin, 2026-11-22). Once the tag is gone
+    // Remove is what it always was below. Connect is untouched: on a GPIO
+    // output it toggles the pin.
+    if ( buttonPress == 1 && highlighting.gpioOptionsOffered( ) ) {
+        // This press is spent. clearButtonState() keeps it from pairing with
+        // the Remove that closes the options into a double-tap undo, and its
+        // hold suppression keeps the still-held button from registering
+        // again; the carousel waits for the release before Remove can close
+        // it (its probe exits start disarmed).
+        probeButton.clearButtonState( );
+        highlighting.openGpioOptions( );
+        blockProbeButton = 500;
+        blockProbeButtonTimer = millis( );
+        return;
+    }
+
     // Handle probe toggle when brightenedNet is active
     if ( brightenedNet > 0 ) {
         int probeToggleResult = probeToggle( buttonPress );

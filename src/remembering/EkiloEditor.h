@@ -100,7 +100,7 @@ struct EditorConfig {
 // Syntax highlighting definition
 struct SyntaxDefinition {
     const char** filematch;           // File extension matches
-    const char** keywords;            // Keywords to highlight
+    const char* const* keywords;      // Keywords to highlight
     const char* singleline_comment_start; // Single line comment start
     const char* multiline_comment_start;   // Multi-line comment start
     const char* multiline_comment_end;     // Multi-line comment end

@@ -159,6 +159,9 @@ struct OledTextRow {
                             // measured ink box, so rows with different text
                             // (descenders, ascender mixes) share a stable
                             // baseline; descender tails draw into the gap
+    int8_t      leftPad;    // >0: a LEFT-aligned row starts this many px in
+                            // instead of the default pad (a reading that has
+                            // to clear a right-anchored tag on its own row)
 };
 
 // Comprehensive text information structure

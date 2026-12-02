@@ -2190,13 +2190,13 @@ int printNodeOrName(
       }
   }
 
-const char* defNanoToCharShort[35] = {
+const char* const defNanoToCharShort[35] = {
     "VIN",  "D0",   "D1",   "D2",     "D3",     "D4",       "D5",     "D6",
     "D7",   "D8",   "D9",   "D10",    "D11",    "D12",      "D13",    "RST", // 84 = NANO_RESET (was "3V3": the OG routes it, and a connected RESET read as a supply)
     "AREF", "A0",   "A1",   "A2",     "A3",     "A4",       "A5",     "A6",
     "A7",   "RST0", "RST1", "N_GND1", "N_GND0", "NANO_3V3", "NANO_5V" };
 
-const char* defSpecialToCharShort[49] = {
+const char* const defSpecialToCharShort[49] = {
     "GND",      "TOP_R",   "BOT_R",   "3V3",       "TOP_GND",  "5V",
     "DAC_0",    "DAC_1",   "I_POS",   "I_NEG",     "ADC_0",    "ADC_1",
     "ADC_2",    "ADC_3",   "ADC_4",   "ADC_7",     "UART_Tx",  "UART_Rx",
@@ -2207,7 +2207,7 @@ const char* defSpecialToCharShort[49] = {
     "BLDG_BOT", "BUF_IN",  "BUF_OUT"
   };
 
-const char* defNanoToCharLong[35] = {
+const char* const defNanoToCharLong[35] = {
     "NANO_VIN",   "NANO_D0",   "NANO_D1",     "NANO_D2",     "NANO_D3",
     "NANO_D4",    "NANO_D5",   "NANO_D6",     "NANO_D7",     "NANO_D8",
     "NANO_D9",    "NANO_D10",  "NANO_D11",    "NANO_D12",    "NANO_D13",
@@ -2216,7 +2216,7 @@ const char* defNanoToCharLong[35] = {
     "NANO_RST0",  "NANO_RST1", "NANO_N_GND1", "NANO_N_GND0", "NANO_3V3",
     "NANO_5V" };
 
-const char* defSpecialToCharLong[49] = {
+const char* const defSpecialToCharLong[49] = {
     "GND",         "TOP_RAIL",     "BOTTOM_RAIL",  "SUPPLY_3V3",
     "TOP_GND",     "SUPPLY_5V",    "DAC0",         "DAC1",
     "ISENSE_PLUS", "ISENSE_MINUS", "ADC0",         "ADC1",

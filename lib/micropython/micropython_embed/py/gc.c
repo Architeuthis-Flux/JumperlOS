@@ -677,6 +677,12 @@ static void gc_sweep_run_finalisers(void) {
     #endif // MICROPY_ENABLE_FINALISER || MICROPY_PY_WEAKREF
 }
 
+// JUMPERLESS PATCH: which non-first areas gc_sweep_free_blocks() may hand
+// to MP_PLAT_FREE_HEAP(). Stock behaviour is "all of them".
+#ifndef MP_PLAT_HEAP_AREA_IS_AUTO
+#define MP_PLAT_HEAP_AREA_IS_AUTO(area) (1)
+#endif
+
 // Free unmarked heads and their tails
 static void gc_sweep_free_blocks(void) {
     #if MICROPY_PY_GC_COLLECT_RETVAL
@@ -726,7 +732,12 @@ static void gc_sweep_free_blocks(void) {
 
         #if MICROPY_GC_SPLIT_HEAP_AUTO
         // Free any empty area, aside from the first one
-        if (last_used_block == 0 && prev_area != NULL) {
+        // JUMPERLESS PATCH: only areas the GC allocated itself, and only
+        // when block 0 is free too (last_used_block == 0 is also what an
+        // area with one live block-0 object looks like).
+        if (last_used_block == 0 && prev_area != NULL
+            && ATB_GET_KIND(area, 0) == AT_FREE
+            && MP_PLAT_HEAP_AREA_IS_AUTO(area)) {
             DEBUG_printf("gc_sweep_free_blocks free empty area %p\n", area);
             NEXT_AREA(prev_area) = NEXT_AREA(area);
             MP_PLAT_FREE_HEAP(area);

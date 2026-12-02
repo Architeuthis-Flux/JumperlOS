@@ -39,6 +39,7 @@
 #include "States.h"          // globalState — the single largest static buffer (memory map)
 #include "GraphicOverlays.h" // graphicOverlayState — large overlay state buffer (memory map)
 #include "SharedBuffer.h"    // borrowed as scratch for the memory-map renderer
+#include "Python_Proper.h"   // mpMemoryReport() on the memory usage page
 #include "FatFS.h"      // FatFS.info() for the flash partition usage map
 #include <malloc.h>     // mallinfo() for the SRAM heap usage map
 #include <math.h>       // lroundf() for the color ramp
@@ -1149,6 +1150,11 @@ void action_memoryUsage() {
 
     // The totals say there is a problem; the ledger says which stage caused it.
     heapLedgerPrint();
+
+    // What MicroPython has, can still take, and what else is on this heap
+    // (the same lines as jumperless.mem_report()).
+    Serial.print("\n\r");
+    mpMemoryReport(Serial);
     
     // PSRAM if available
     size_t psramSize = rp2040.getPSRAMSize();
@@ -1524,8 +1530,14 @@ void action_memoryMap() {
     // instead of reserving a dedicated one. On PSRAM units it lives in PSRAM (so
     // the SRAM map stays clean); otherwise it's already on the SRAM heap. We
     // clear() it on the way out since we scribble binary into its body.
+    // Only when the borrow costs no SRAM, though: rawBuffer() allocates the
+    // buffer if nobody has yet, and it is never freed - so on a board without
+    // PSRAM, opening this map used to take 24 KB off the heap for good and
+    // then report that as the heap's state. If the buffer isn't there, the
+    // temporary block below is drawn (as "map scratch") and freed instead.
     SharedBuffer& shared = SharedBuffer::getInstance();
-    MemSeg* segScratch = (MemSeg*)shared.rawBuffer();
+    MemSeg* segScratch = (shared.allocated() || psram_available())
+                             ? (MemSeg*)shared.rawBuffer() : nullptr;
     const bool borrowed = (segScratch != nullptr);
     int segCap = kMaxSegs;
     if (!borrowed) {

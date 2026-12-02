@@ -6,6 +6,8 @@
 
 #include "PartDb.h"
 
+#include <stdarg.h>  // partTextAppendf
+#include <stdio.h>   // vsnprintf
 #include <string.h>  // memset/strncpy (partdbInstantiate)
 
 #include "States.h"  // MAX_PART_PINS (24 V5 / 16 OG), PartDefinition
@@ -293,4 +295,165 @@ void partdbInstantiate(const PartDbRecord& r, PartDefinition& out) {
     out.pins[j].connect = -1;   // NEVER wired, NEVER powered - the user does that
     out.pins[j].pinClass = sp.pinClass;
   }
+}
+
+//==============================================================================
+// Text form (contract: PartDb.h). The name tables below MUST match CLASSES
+// and ROLES in scripts/generate_partdb.py - they are the same vocabulary a
+// source file is written in.
+//==============================================================================
+
+static const char* const kPdbClassNames[PARTDB_NUM_CLASSES] = {
+    "LOGIC", "ANALOG", "DISCRETE", "TRANSISTOR", "DISPLAY", "MODULE",
+};
+static const char* const kPdbSubNames[PARTDB_NUM_CLASSES][PARTDB_MAX_SUBCLASSES] = {
+    {"s7400", "s4000", "other", 0, 0, 0},
+    {"opamp", "clock", "audio", "power", "other", 0},
+    {"resistor", "capacitor", "led", "inductor", "diode", "pot"},
+    {"bjt", "mosfet", "other", 0, 0, 0},
+    {"oled", "lcd", "mip", "led_direct", "led_driver", "led_addr"},
+    {"sensor", "io", "memory", "other", 0, 0},
+};
+static const char* const kPdbRoleNames[] = {
+    "NONE", "VCC", "GND", "SDA", "SCL", "MOSI", "MISO", "SCK", "CS",
+    "DC", "RST", "BL", "DIN", "DOUT", "CLK", "EN", "INT", "ADDR",
+};
+
+bool partTextAppendf(char* out, size_t cap, size_t* len, const char* fmt, ...) {
+  if (out == 0 || len == 0 || *len >= cap) {
+    return false;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(out + *len, cap - *len, fmt, ap);
+  va_end(ap);
+  if (n < 0 || (size_t)n >= cap - *len) {
+    out[*len] = '\0';  // drop the partial write
+    return false;
+  }
+  *len += (size_t)n;
+  return true;
+}
+
+const char* partdbClassName(uint8_t partClass) {
+  return (partClass < PARTDB_NUM_CLASSES) ? kPdbClassNames[partClass] : 0;
+}
+
+int partdbClassByName(const char* name) {
+  if (name == 0) {
+    return -1;
+  }
+  for (int i = 0; i < PARTDB_NUM_CLASSES; i++) {
+    if (pdbFoldCmp(name, kPdbClassNames[i]) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+bool partdbFormatRecord(const PartDbRecord& r, char* out, size_t cap,
+                        size_t* len, bool withVectors) {
+  bool ok = true;
+#define PDB_F(...) ok = partTextAppendf(out, cap, len, __VA_ARGS__) && ok
+  const PartDbPinout& po = partdb_pinouts[r.pinoutIdx];
+  uint16_t recIdx = (uint16_t)(&r - partdb_records);
+
+  PDB_F("id=%s\nname=%s\ndesc=%s\n", r.id, r.displayName, r.desc ? r.desc : "");
+  PDB_F("class=%s\n", partdbClassName(r.partClass) ? partdbClassName(r.partClass) : "");
+  if (r.partClass < PARTDB_NUM_CLASSES && r.subClass < PARTDB_MAX_SUBCLASSES &&
+      kPdbSubNames[r.partClass][r.subClass] != 0) {
+    PDB_F("subclass=%s\n", kPdbSubNames[r.partClass][r.subClass]);
+  }
+  if (po.footprint == PARTDB_FOOT_AXIAL2) {
+    PDB_F("package=axial2\n");
+  } else {
+    PDB_F("package=%s%u\n", po.footprint == PARTDB_FOOT_DIP ? "dip" : "sip",
+          (unsigned)po.pinCount);
+  }
+  PDB_F("placeable#=%d\n", partdbPlaceableHere(r) ? 1 : 0);
+
+  // aliases: every other name that resolves to this record
+  bool any = false;
+  for (uint16_t i = 0; i < partdb_numNames; i++) {
+    if (partdb_names[i].recIdx != recIdx) continue;
+    if (pdbFoldCmp(partdb_names[i].name, r.id) == 0) continue;
+    PDB_F("%s%s", any ? "," : "aliases[]=", partdb_names[i].name);
+    any = true;
+  }
+  if (any) PDB_F("\n");
+
+  // pins, in listed (physical) order; roles ride a parallel list
+  PDB_F("pins[]=");
+  for (int j = 0; j < po.numPins; j++) {
+    PDB_F("%s%s", j ? "," : "", po.pins[j].name);
+  }
+  PDB_F("\nroles[]=");
+  for (int j = 0; j < po.numPins; j++) {
+    uint8_t role = po.pins[j].role;
+    PDB_F("%s%s", j ? "," : "",
+          role < sizeof(kPdbRoleNames) / sizeof(kPdbRoleNames[0])
+              ? kPdbRoleNames[role] : "NONE");
+  }
+  PDB_F("\n");
+
+  if (r.defaultValue != 0) PDB_F("value=%s\n", r.defaultValue);
+  if (r.driverKey != 0) PDB_F("driver=%s\n", r.driverKey);
+
+  if (r.i2cIdentIdx != 0xFF && r.i2cIdentIdx < partdb_numI2cIdents) {
+    const PartDbI2cIdent& id = partdb_i2cIdents[r.i2cIdentIdx];
+    PDB_F("i2c#[]=");
+    for (int a = 0; a < id.numAddrs; a++) {
+      int addr = (id.flags & PARTDB_I2C_FLAG_RANGE) ? id.addrs[0] + a
+                                                    : (a < 4 ? id.addrs[a] : -1);
+      if (addr < 0) break;
+      PDB_F("%s%d", a ? "," : "", addr);
+    }
+    PDB_F("\n");
+    if (id.flags & PARTDB_I2C_FLAG_WHOAMI) {
+      PDB_F("whoami=0x%02X=0x%02X&0x%02X\n", id.whoAmIReg, id.whoAmIValue,
+            id.whoAmIMask);
+    }
+    if (id.flags & PARTDB_I2C_FLAG_WHOAMI2) {
+      PDB_F("whoami2=0x%02X=0x%02X&0x%02X\n", id.whoAmIReg2, id.whoAmIValue2,
+            id.whoAmIMask2);
+    }
+    if (id.probeOrder != 100) PDB_F("probe_order#=%d\n", (int)id.probeOrder);
+  }
+
+  const char* fp = partdbFingerprintOf(r);
+  if (fp != 0) PDB_F("fingerprint=%s\n", fp);
+
+  const PartDbVectorSet* vs = partdbVectorSetOf(r);
+  if (vs != 0) {
+    PDB_F("vectors#=%d\n", (int)vs->numSteps);
+  }
+  if (vs != 0 && withVectors) {
+    PDB_F("vec_supply=%s\n", vs->supply == PARTDB_VEC_SUPPLY_5V ? "5v"
+                             : vs->supply == PARTDB_VEC_SUPPLY_3V3 ? "3v3"
+                                                                   : "either");
+    if (vs->iccMin10 != 0 || vs->iccMax10 != 0) {
+      PDB_F("icc=%d.%d-%d.%d\n", vs->iccMin10 / 10, vs->iccMin10 % 10,
+            vs->iccMax10 / 10, vs->iccMax10 % 10);
+    }
+    // One line per step in the source grammar: an input is written when it
+    // changes (every input on the first line), an output when it is checked.
+    for (int s = 0; s < vs->numSteps; s++) {
+      PDB_F("vec+=");
+      bool first = true;
+      for (int i = 0; i < vs->numIn; i++) {
+        int lvl = (vs->inBits[s] >> i) & 1;
+        if (s > 0 && lvl == ((vs->inBits[s - 1] >> i) & 1)) continue;
+        PDB_F("%s%d=%d", first ? "" : " ", (int)vs->inPins[i], lvl);
+        first = false;
+      }
+      PDB_F("%s->", first ? "" : " ");
+      for (int o = 0; o < vs->numOut; o++) {
+        if (!((vs->outCare[s] >> o) & 1)) continue;
+        PDB_F(" %d=%d", (int)vs->outPins[o], (int)((vs->outBits[s] >> o) & 1));
+      }
+      PDB_F("\n");
+    }
+  }
+#undef PDB_F
+  return ok;
 }

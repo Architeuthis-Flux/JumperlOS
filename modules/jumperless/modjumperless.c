@@ -127,6 +127,26 @@ const char* jl_part_identify( int row1, int row2, int row3 );
 const char* jl_part_clamp_fingerprint( int baseRow, int width, int gndRow,
                                        int vddRow );
 const char* jl_part_vectors( int baseRow, int width, int gndRow, int vddRow );
+// Parts library + tester, as text records (src/partdb/PartDb.h "Text form")
+int jl_remove_part_pin( const char* name, const char* pinName, int rowHint );
+const char* jl_partdb_find( const char* name );
+int jl_partdb_count( void );
+const char* jl_partdb_id_at( int idx, int* classOut );
+int jl_partdb_class_by_name( const char* name );
+int jl_partdb_i2c( int addr, const char** idsOut, int maxOut );
+const char* jl_partdb_place( const char* id, const int* rows, int nRows, int* errOut );
+int jl_parts_clear( void );
+const char* jl_part_measure( int row1, int row2, int row3 );
+const char* jl_part_resistance( int rowA, int rowB );
+const char* jl_part_capacitance( int rowA, int rowB );
+const char* jl_part_iv( int rowA, int rowB, float targetMa, float vMax );
+const char* jl_parts_scan( int place, int wire );
+const char* jl_part_test( const char* name, int assign );
+const char* jl_part_identify_chip( int baseRow, int width, int gndRow, int vddRow );
+const char* jl_part_run_vectors( int baseRow, int width, int gndRow, int vddRow,
+                                 int rotated, int use5V, const uint8_t* inPins,
+                                 int nIn, const uint8_t* outPins, int nOut,
+                                 const uint16_t* inBits, int nSteps );
 
 void jl_restore_micropython_entry_state( void );
 int jl_has_unsaved_changes( void );
@@ -2804,6 +2824,312 @@ static mp_obj_t jl_list_parts_func( void ) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0( jl_list_parts_obj, jl_list_parts_func );
 
+//=============================================================================
+// Parts library + parts tester
+//=============================================================================
+// The C side answers these in text (src/partdb/PartDb.h, "Text form"):
+// "key=value\n" fields, a blank line between records, and a suffix on the
+// KEY for the type - key# an integer, key~ a float, key[] a comma list
+// (key#[] / key~[] of numbers), key+ one more entry of a list. The helpers
+// below turn that into dicts, so a new field is one line of C on the far
+// side and nothing here.
+
+// (test/test_parts_text/ compiles everything between the two TEXT BRIDGE
+// markers on the host, against a stand-in for the mp_obj calls.)
+// ---- TEXT BRIDGE BEGIN ----
+// kind: 0 = text, '#' = integer, '~' = float
+static mp_obj_t jl_text_value( const char* s, size_t len, char kind ) {
+    if ( kind == 0 ) return mp_obj_new_str( s, len );
+    char tmp[ 32 ];
+    if ( len >= sizeof( tmp ) ) len = sizeof( tmp ) - 1;
+    memcpy( tmp, s, len );
+    tmp[ len ] = '\0';
+    if ( kind == '#' ) return mp_obj_new_int( atoi( tmp ) );
+    return mp_obj_new_float( (mp_float_t)strtod( tmp, NULL ) );
+}
+
+static mp_obj_t jl_text_list( const char* s, size_t len, char kind ) {
+    mp_obj_t list = mp_obj_new_list( 0, NULL );
+    const char* end = s + len;
+    while ( s < end ) {
+        const char* comma = memchr( s, ',', (size_t)( end - s ) );
+        const char* item_end = ( comma != NULL ) ? comma : end;
+        size_t n = (size_t)( item_end - s );
+        mp_obj_list_append( list, jl_text_value( s, n, kind ) );
+        s = ( comma != NULL ) ? comma + 1 : end;
+    }
+    return list;
+}
+
+// One record -> dict. *cursor is left at the start of the next record.
+static mp_obj_t jl_fields_to_dict( const char** cursor ) {
+    mp_obj_t dict = mp_obj_new_dict( 0 );
+    const char* p = *cursor;
+    while ( *p != '\0' ) {
+        if ( *p == '\n' ) {   // the blank line that ends a record
+            p++;
+            break;
+        }
+        const char* eol = strchr( p, '\n' );
+        if ( eol == NULL ) eol = p + strlen( p );
+        const char* eq = memchr( p, '=', (size_t)( eol - p ) );
+        if ( eq != NULL && eq > p ) {
+            const char* kend = eq;
+            bool is_list = false, is_append = false;
+            char kind = 0;
+            if ( kend - p > 2 && kend[ -1 ] == ']' && kend[ -2 ] == '[' ) {
+                is_list = true;
+                kend -= 2;
+            }
+            if ( kend - p > 1 && ( kend[ -1 ] == '#' || kend[ -1 ] == '~' ) ) {
+                kind = kend[ -1 ];
+                kend--;
+            }
+            if ( kend - p > 1 && kend[ -1 ] == '+' ) {
+                is_append = true;
+                kend--;
+            }
+            mp_obj_t key = mp_obj_new_str( p, (size_t)( kend - p ) );
+            const char* v = eq + 1;
+            size_t vlen = (size_t)( eol - v );
+            if ( is_append ) {
+                mp_map_elem_t* e = mp_map_lookup( mp_obj_dict_get_map( dict ), key, MP_MAP_LOOKUP );
+                mp_obj_t lst;
+                if ( e == NULL ) {
+                    lst = mp_obj_new_list( 0, NULL );
+                    mp_obj_dict_store( dict, key, lst );
+                } else {
+                    lst = e->value;
+                }
+                mp_obj_list_append( lst, mp_obj_new_str( v, vlen ) );
+            } else if ( is_list ) {
+                mp_obj_dict_store( dict, key, jl_text_list( v, vlen, kind ) );
+            } else {
+                mp_obj_dict_store( dict, key, jl_text_value( v, vlen, kind ) );
+            }
+        }
+        p = ( *eol == '\0' ) ? eol : eol + 1;
+    }
+    *cursor = p;
+    return dict;
+}
+
+static mp_obj_t jl_text_to_dict( const char* text ) {
+    const char* cur = text;
+    return jl_fields_to_dict( &cur );
+}
+
+// A scan report -> one dict: the first record is the summary, every record
+// after it is a finding and lands in its "found" list - except the closing
+// kind=scan_end record, whose fields (status, placed) belong to the summary.
+static mp_obj_t jl_scan_text_to_dict( const char* text ) {
+    const char* cur = text;
+    mp_obj_t summary = jl_fields_to_dict( &cur );
+    mp_obj_t found = mp_obj_new_list( 0, NULL );
+    mp_obj_t kind_key = mp_obj_new_str( "kind", 4 );
+    while ( *cur != '\0' ) {
+        mp_obj_t rec = jl_fields_to_dict( &cur );
+        mp_map_t* map = mp_obj_dict_get_map( rec );
+        mp_map_elem_t* k = mp_map_lookup( map, kind_key, MP_MAP_LOOKUP );
+        if ( k != NULL && mp_obj_is_str( k->value ) &&
+             strcmp( mp_obj_str_get_str( k->value ), "scan_end" ) == 0 ) {
+            for ( size_t i = 0; i < map->alloc; i++ ) {
+                if ( !mp_map_slot_is_filled( map, i ) ) continue;
+                if ( mp_obj_equal( map->table[ i ].key, kind_key ) ) continue;
+                mp_obj_dict_store( summary, map->table[ i ].key, map->table[ i ].value );
+            }
+        } else if ( map->used > 0 ) {
+            mp_obj_list_append( found, rec );
+        }
+    }
+    mp_obj_dict_store( summary, mp_obj_new_str( "found", 5 ), found );
+    return summary;
+}
+// ---- TEXT BRIDGE END ----
+
+// A row argument: an int, or anything else that turns into one (a node).
+static int jl_row_arg( mp_obj_t o ) {
+    return mp_obj_get_int( o );
+}
+
+// partdb_find(name) -> dict, or None when the library has no such part
+static mp_obj_t jl_partdb_find_func( mp_obj_t name_obj ) {
+    const char* rec = jl_partdb_find( mp_obj_str_get_str( name_obj ) );
+    if ( rec == NULL ) return mp_const_none;
+    return jl_text_to_dict( rec );
+}
+static MP_DEFINE_CONST_FUN_OBJ_1( jl_partdb_find_obj, jl_partdb_find_func );
+
+// partdb_list([class]) -> list of ids. class: "LOGIC", "ANALOG", "DISCRETE",
+// "TRANSISTOR", "DISPLAY" or "MODULE" (any case).
+static mp_obj_t jl_partdb_list_func( size_t n_args, const mp_obj_t* args ) {
+    int want = -1;
+    if ( n_args > 0 && args[ 0 ] != mp_const_none ) {
+        want = jl_partdb_class_by_name( mp_obj_str_get_str( args[ 0 ] ) );
+        if ( want < 0 )
+            mp_raise_ValueError( "class is LOGIC, ANALOG, DISCRETE, TRANSISTOR, DISPLAY or MODULE" );
+    }
+    mp_obj_t list = mp_obj_new_list( 0, NULL );
+    int n = jl_partdb_count( );
+    for ( int i = 0; i < n; i++ ) {
+        int cls = -1;
+        const char* id = jl_partdb_id_at( i, &cls );
+        if ( id == NULL || ( want >= 0 && cls != want ) ) continue;
+        mp_obj_list_append( list, mp_obj_new_str( id, strlen( id ) ) );
+    }
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_partdb_list_obj, 0, 1, jl_partdb_list_func );
+
+// partdb_i2c(addr) -> list of ids that answer at that I2C address
+static mp_obj_t jl_partdb_i2c_func( mp_obj_t addr_obj ) {
+    const char* ids[ 8 ];
+    int n = jl_partdb_i2c( mp_obj_get_int( addr_obj ), ids, 8 );
+    mp_obj_t list = mp_obj_new_list( 0, NULL );
+    for ( int i = 0; i < n; i++ )
+        mp_obj_list_append( list, mp_obj_new_str( ids[ i ], strlen( ids[ i ] ) ) );
+    return list;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1( jl_partdb_i2c_obj, jl_partdb_i2c_func );
+
+// partdb_place(id, rows) -> the placed part's name, or None when refused.
+// rows: one row (pin 1), or a list - an axial part's two ends, or one row
+// per pin of a SIP part in the library's pin order.
+static mp_obj_t jl_partdb_place_func( mp_obj_t id_obj, mp_obj_t rows_obj ) {
+    int rows[ 24 ];
+    int n = 0;
+    if ( mp_obj_is_int( rows_obj ) ) {
+        rows[ n++ ] = mp_obj_get_int( rows_obj );
+    } else {
+        size_t len;
+        mp_obj_t* items;
+        mp_obj_get_array( rows_obj, &len, &items );
+        if ( len < 1 || len > 24 ) mp_raise_ValueError( "rows: 1 to 24 rows" );
+        for ( size_t i = 0; i < len; i++ ) rows[ n++ ] = jl_row_arg( items[ i ] );
+    }
+    int err = 0;
+    const char* name = jl_partdb_place( mp_obj_str_get_str( id_obj ), rows, n, &err );
+    if ( name == NULL ) {
+        // -4 already said why on the main serial port (PARTDB place refused)
+        if ( err == -1 ) mp_printf( &mp_plat_print, "partdb_place: not in the library (partdb_list())\n" );
+        else if ( err == -2 ) mp_printf( &mp_plat_print, "partdb_place: that part does not fit this board\n" );
+        else if ( err == -3 ) mp_printf( &mp_plat_print, "partdb_place: rows is pin 1's row, an axial part's 2 ends, or one row per pin of a SIP part\n" );
+        else mp_printf( &mp_plat_print, "partdb_place: refused (the reason is on the main serial port)\n" );
+        return mp_const_none;
+    }
+    return mp_obj_new_str( name, strlen( name ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_2( jl_partdb_place_obj, jl_partdb_place_func );
+
+// parts_clear() -> how many parts were removed
+static mp_obj_t jl_parts_clear_func( void ) {
+    return mp_obj_new_int( jl_parts_clear( ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_0( jl_parts_clear_obj, jl_parts_clear_func );
+
+// remove_part_pin(name, pin [, row]) -> 0 / -1. Takes one leg off a placed
+// part; the last leg takes the part with it. row picks between two pins
+// that share a name (a display with two GND legs).
+static mp_obj_t jl_remove_part_pin_func( size_t n_args, const mp_obj_t* args ) {
+    int row = ( n_args > 2 ) ? jl_row_arg( args[ 2 ] ) : -1;
+    return mp_obj_new_int( jl_remove_part_pin( mp_obj_str_get_str( args[ 0 ] ),
+                                               mp_obj_str_get_str( args[ 1 ] ), row ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_remove_part_pin_obj, 2, 3, jl_remove_part_pin_func );
+
+// part_measure(row1, row2 [, row3]) -> dict (part_identify's reading)
+static mp_obj_t jl_part_measure_func( size_t n_args, const mp_obj_t* args ) {
+    int r3 = ( n_args > 2 ) ? jl_row_arg( args[ 2 ] ) : -1;
+    return jl_text_to_dict( jl_part_measure( jl_row_arg( args[ 0 ] ), jl_row_arg( args[ 1 ] ), r3 ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_part_measure_obj, 2, 3, jl_part_measure_func );
+
+// part_resistance(row_a, row_b) -> dict
+static mp_obj_t jl_part_resistance_func( mp_obj_t a, mp_obj_t b ) {
+    return jl_text_to_dict( jl_part_resistance( jl_row_arg( a ), jl_row_arg( b ) ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_2( jl_part_resistance_obj, jl_part_resistance_func );
+
+// part_capacitance(row_a, row_b) -> dict
+static mp_obj_t jl_part_capacitance_func( mp_obj_t a, mp_obj_t b ) {
+    return jl_text_to_dict( jl_part_capacitance( jl_row_arg( a ), jl_row_arg( b ) ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_2( jl_part_capacitance_obj, jl_part_capacitance_func );
+
+// part_iv(row_a, row_b, mA [, v_max=5.5]) -> dict
+static mp_obj_t jl_part_iv_func( size_t n_args, const mp_obj_t* args ) {
+    float v_max = ( n_args > 3 ) ? (float)mp_obj_get_float( args[ 3 ] ) : 5.5f;
+    return jl_text_to_dict( jl_part_iv( jl_row_arg( args[ 0 ] ), jl_row_arg( args[ 1 ] ),
+                                        (float)mp_obj_get_float( args[ 2 ] ), v_max ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_part_iv_obj, 3, 4, jl_part_iv_func );
+
+// parts_scan([place=False [, wire=False]]) -> dict. The summary's own
+// fields, plus "found": one dict per finding.
+static mp_obj_t jl_parts_scan_func( size_t n_args, const mp_obj_t* args ) {
+    int place = ( n_args > 0 ) ? mp_obj_is_true( args[ 0 ] ) : 0;
+    int wire = ( n_args > 1 ) ? mp_obj_is_true( args[ 1 ] ) : 0;
+    return jl_scan_text_to_dict( jl_parts_scan( place, wire ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_parts_scan_obj, 0, 2, jl_parts_scan_func );
+
+// part_test(name [, assign=False]) -> dict, or None for a name that is not placed
+static mp_obj_t jl_part_test_func( size_t n_args, const mp_obj_t* args ) {
+    int assign = ( n_args > 1 ) ? mp_obj_is_true( args[ 1 ] ) : 0;
+    const char* rec = jl_part_test( mp_obj_str_get_str( args[ 0 ] ), assign );
+    if ( rec == NULL ) return mp_const_none;
+    return jl_text_to_dict( rec );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_part_test_obj, 1, 2, jl_part_test_func );
+
+// part_identify_chip(base_row, width [, gnd_row, vdd_row]) -> dict
+static mp_obj_t jl_part_identify_chip_func( size_t n_args, const mp_obj_t* args ) {
+    int gnd = ( n_args > 2 ) ? jl_row_arg( args[ 2 ] ) : -1;
+    int vdd = ( n_args > 3 ) ? jl_row_arg( args[ 3 ] ) : -1;
+    return jl_text_to_dict( jl_part_identify_chip( jl_row_arg( args[ 0 ] ),
+                                                   mp_obj_get_int( args[ 1 ] ), gnd, vdd ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_part_identify_chip_obj, 2, 4, jl_part_identify_chip_func );
+
+// A chip pin number, checked BEFORE it is narrowed: pin 257 must not turn
+// into pin 1 on its way into a uint8_t.
+static uint8_t jl_chip_pin_arg( mp_obj_t o ) {
+    mp_int_t pin = mp_obj_get_int( o );
+    if ( pin < 1 || pin > 48 ) mp_raise_ValueError( "pin numbers are 1 to the chip's pin count" );
+    return (uint8_t)pin;
+}
+
+// part_run_vectors(base_row, width, gnd_row, vdd_row, in_pins, out_pins,
+//                  steps [, supply=5 [, rotated=False]]) -> dict
+// steps is a list of ints: bit i of a step is the level driven on
+// in_pins[i]. outputs comes back the same way: bit o = out_pins[o] read high.
+static mp_obj_t jl_part_run_vectors_func( size_t n_args, const mp_obj_t* args ) {
+    uint8_t in_pins[ 9 ], out_pins[ 16 ];
+    uint16_t bits[ 64 ];
+    size_t n_in, n_out, n_steps;
+    mp_obj_t* items;
+    mp_obj_get_array( args[ 4 ], &n_in, &items );
+    if ( n_in > 9 ) mp_raise_ValueError( "in_pins: at most 9" );
+    for ( size_t i = 0; i < n_in; i++ ) in_pins[ i ] = jl_chip_pin_arg( items[ i ] );
+    mp_obj_get_array( args[ 5 ], &n_out, &items );
+    if ( n_out < 1 || n_out > 16 ) mp_raise_ValueError( "out_pins: 1 to 16" );
+    for ( size_t i = 0; i < n_out; i++ ) out_pins[ i ] = jl_chip_pin_arg( items[ i ] );
+    mp_obj_get_array( args[ 6 ], &n_steps, &items );
+    if ( n_steps < 1 || n_steps > 64 ) mp_raise_ValueError( "steps: 1 to 64" );
+    for ( size_t i = 0; i < n_steps; i++ ) {
+        mp_int_t b = mp_obj_get_int( items[ i ] );
+        if ( b < 0 || b >= ( (mp_int_t)1 << n_in ) ) mp_raise_ValueError( "steps: a bit for a pin that is not in in_pins" );
+        bits[ i ] = (uint16_t)b;
+    }
+    int use_5v = ( n_args > 7 ) ? ( mp_obj_get_float( args[ 7 ] ) >= 4.0 ) : 1;
+    int rotated = ( n_args > 8 ) ? mp_obj_is_true( args[ 8 ] ) : 0;
+    return jl_text_to_dict( jl_part_run_vectors(
+        jl_row_arg( args[ 0 ] ), mp_obj_get_int( args[ 1 ] ), jl_row_arg( args[ 2 ] ),
+        jl_row_arg( args[ 3 ] ), rotated, use_5v, in_pins, (int)n_in, out_pins, (int)n_out,
+        bits, (int)n_steps ) );
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_part_run_vectors_obj, 7, 9, jl_part_run_vectors_func );
+
 // guide_progress() -> guided-placement step, or -1 when no guide is loaded
 static mp_obj_t jl_guide_progress_func( void ) {
     return mp_obj_new_int( jl_guide_progress( ) );
@@ -4799,13 +5125,19 @@ static mp_obj_t jl_help_func( size_t n_args, const mp_obj_t* args ) {
         jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"INA\")              - INA current/power monitor\n" );
         jl_cycle_term_color( false, 100.0, 1 );
+        mp_printf( &mp_plat_print, "  help(\"AUDIO\")            - USB audio (ADC channels as a microphone)\n" );
+        jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"NODES\")            - Node connections\n" );
         jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"NETS\")             - Net info (names, colors)\n" );
         jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"SLOTS\")            - Slot management\n" );
         jl_cycle_term_color( false, 100.0, 1 );
+        mp_printf( &mp_plat_print, "  help(\"PARTS\")            - Parts: place, identify, test, the library\n" );
+        jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"OLED\")             - OLED display\n" );
+        jl_cycle_term_color( false, 100.0, 1 );
+        mp_printf( &mp_plat_print, "  help(\"OVERLAY\")          - Breadboard LED overlays\n" );
         jl_cycle_term_color( false, 100.0, 1 );
         mp_printf( &mp_plat_print, "  help(\"PROBE\")            - Probe and button functions\n" );
         jl_cycle_term_color( false, 100.0, 1 );
@@ -4826,10 +5158,13 @@ static mp_obj_t jl_help_func( size_t n_args, const mp_obj_t* args ) {
         jl_help_section( "PWM" );
         jl_help_section( "WAVEGEN" );
         jl_help_section( "INA" );
+        jl_help_section( "AUDIO" );
         jl_help_section( "NODES" );
         jl_help_section( "NETS" );
         jl_help_section( "SLOTS" );
+        jl_help_section( "PARTS" );
         jl_help_section( "OLED" );
+        jl_help_section( "OVERLAY" );
         jl_help_section( "PROBE" );
         jl_help_section( "CLICKWHEEL" );
         jl_help_section( "STATUS" );
@@ -4867,7 +5202,7 @@ void jl_help_section( const char* section ) {
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "DAC" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "DAC (Digital-to-Analog Converter):\n\n" );
-        mp_printf( &mp_plat_print, "   dac_set(channel, voltage)         - Set DAC output voltage\n" );
+        mp_printf( &mp_plat_print, "   dac_set(channel, voltage, [save]) - Set DAC output voltage (save: default True)\n" );
         mp_printf( &mp_plat_print, "   dac_get(channel)                  - Get DAC output voltage\n" );
         mp_printf( &mp_plat_print, "   set_dac(channel, voltage)         - Alias for dac_set\n" );
         mp_printf( &mp_plat_print, "   get_dac(channel)                  - Alias for dac_get\n\n" );
@@ -4884,7 +5219,7 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "ADC (Analog-to-Digital Converter):\n\n" );
         mp_printf( &mp_plat_print, "   adc_get(channel)                  - Read ADC input voltage\n" );
         mp_printf( &mp_plat_print, "   get_adc(channel)                  - Alias for adc_get\n\n" );
-        mp_printf( &mp_plat_print, "                                              channel: 0-4\n\n" );
+        mp_printf( &mp_plat_print, "          channel: 0-7 (0-3 breadboard ADCs, 4 0-5V, 5 probe pad, 7 probe tip)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "GPIO" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
@@ -4895,7 +5230,13 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   gpio_set_dir(pin, direction)     - Set GPIO pin direction\n" );
         mp_printf( &mp_plat_print, "   gpio_get_dir(pin)                - Get GPIO pin direction\n" );
         mp_printf( &mp_plat_print, "   gpio_set_pull(pin, pull)         - Set GPIO pull-up/down\n" );
-        mp_printf( &mp_plat_print, "   gpio_get_pull(pin)               - Get GPIO pull-up/down\n\n" );
+        mp_printf( &mp_plat_print, "   gpio_get_pull(pin)               - Get GPIO pull-up/down\n" );
+        mp_printf( &mp_plat_print, "   gpio_set_read_floating(pin, on)  - Reads report FLOATING for an undriven pin\n" );
+        mp_printf( &mp_plat_print, "   gpio_get_read_floating(pin)      - Get the read-floating setting\n" );
+        mp_printf( &mp_plat_print, "   gpio_claim_pin(pin)              - Take a pin for direct MicroPython use (e.g. NeoPixels)\n" );
+        mp_printf( &mp_plat_print, "   gpio_release_pin(pin)            - Give a claimed pin back to the firmware\n" );
+        mp_printf( &mp_plat_print, "   gpio_release_all_pins()          - Release every claimed pin (also done when a script exits)\n" );
+        mp_printf( &mp_plat_print, "        claim/release: pass GPIO_1-GPIO_8 (a bare number is a raw RP2350 pin)\n\n" );
         mp_printf( &mp_plat_print, "  Aliases: set_gpio, get_gpio, set_gpio_dir, get_gpio_dir, etc.\n\n" );
         mp_printf( &mp_plat_print, "            pin 1-8: GPIO 1-8\n" );
         mp_printf( &mp_plat_print, "            pin   9: UART Tx\n" );
@@ -4903,6 +5244,10 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "              value: True/False   for HIGH/LOW\n" );
         mp_printf( &mp_plat_print, "          direction: True/False   for OUTPUT/INPUT\n" );
         mp_printf( &mp_plat_print, "               pull: -1/0/1/2     for PULLDOWN/NO_PULL/PULLUP/BUS_KEEPER\n\n" );
+        mp_printf( &mp_plat_print, "  Fake GPIO (a breadboard node as a Pin-like object):\n" );
+        mp_printf( &mp_plat_print, "   FakeGpioPin(node, [mode])        - Object with value([v]), on(), off(), toggle()\n" );
+        mp_printf( &mp_plat_print, "        mode: FAKE_GPIO_OUTPUT (default) or FAKE_GPIO_INPUT\n" );
+        mp_printf( &mp_plat_print, "   FakeGpioDisconnect(node1, node2) - Context manager; currently does nothing\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "PWM" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
@@ -4913,7 +5258,7 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   pwm_stop(pin)                    - Stop PWM on pin\n\n" );
         mp_printf( &mp_plat_print, "  Aliases: set_pwm, set_pwm_duty_cycle, set_pwm_frequency, stop_pwm\n\n" );
         mp_printf( &mp_plat_print, "             pin: 1-8       GPIO pins only\n" );
-        mp_printf( &mp_plat_print, "       frequency: 0.001Hz-62.5MHz default 1000Hz\n" );
+        mp_printf( &mp_plat_print, "       frequency: 0.01Hz-62.5MHz  default 1Hz\n" );
         mp_printf( &mp_plat_print, "      duty_cycle: 0.0-1.0   default 0.5 (50%%)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
@@ -4924,7 +5269,8 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   wavegen_set_wave(shape)          - Set waveform shape\n" );
         mp_printf( &mp_plat_print, "   wavegen_set_amplitude(vpp)       - Set amplitude (0-16 Vpp)\n" );
         mp_printf( &mp_plat_print, "   wavegen_set_offset(v)            - Set DC offset (-8 to +8 V)\n" );
-        mp_printf( &mp_plat_print, "   wavegen_start()                  - Start waveform generation\n" );
+        mp_printf( &mp_plat_print, "   wavegen_start([run])             - Start waveform generation (False stops)\n" );
+        mp_printf( &mp_plat_print, "   wavegen_set_sweep(start, end, s) - Store sweep settings (no sweep runs yet)\n" );
         mp_printf( &mp_plat_print, "   wavegen_stop()                   - Stop waveform generation\n\n" );
         mp_printf( &mp_plat_print, "  Getters: wavegen_get_output(), wavegen_get_freq(), wavegen_get_wave(),\n" );
         mp_printf( &mp_plat_print, "           wavegen_get_amplitude(), wavegen_get_offset(), wavegen_is_running()\n\n" );
@@ -4934,19 +5280,38 @@ void jl_help_section( const char* section ) {
     if ( strcmp( section_upper, "INA" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "INA (Current/Power Monitor):\n\n" );
         mp_printf( &mp_plat_print, "   ina_get_current(sensor)          - Read current in amps\n" );
-        mp_printf( &mp_plat_print, "   ina_get_voltage(sensor)          - Read shunt voltage\n" );
+        mp_printf( &mp_plat_print, "   ina_get_voltage(sensor)          - Read bus voltage (same as ina_get_bus_voltage)\n" );
         mp_printf( &mp_plat_print, "   ina_get_bus_voltage(sensor)      - Read bus voltage\n" );
         mp_printf( &mp_plat_print, "   ina_get_power(sensor)            - Read power in watts\n\n" );
         mp_printf( &mp_plat_print, "  Aliases: get_current, get_voltage, get_bus_voltage, get_power\n\n" );
         mp_printf( &mp_plat_print, "             sensor: 0 or 1\n\n" );
     }
+        jl_cycle_term_color( false, 100.0, 1 );
+    if ( strcmp( section_upper, "AUDIO" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
+        mp_printf( &mp_plat_print, "USB Audio (two ADC channels as a USB microphone):\n\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_setup([left], [right], [full_scale], [dc_block])\n" );
+        mp_printf( &mp_plat_print, "                                    - Route two ADC channels to L/R and enable the device\n" );
+        mp_printf( &mp_plat_print, "        defaults: left 0, right 1, full_scale unchanged, dc_block True\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_enable()               - Advertise the USB microphone (True on success)\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_disable()              - Stop advertising it (alias usb_audio_teardown)\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_is_enabled()           - True if the microphone is advertised\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_active()               - True while the host is streaming\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_status()               - Dict: enabled, streaming, sample_rate, frames_sent, ...\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_set_rate(hz)           - Sample rate, 8000-48000 Hz in 1 kHz steps\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_set_range(volts)       - Full-scale volts, 0.05-20.0\n" );
+        mp_printf( &mp_plat_print, "   usb_audio_save()                 - Save the audio settings\n\n" );
+        mp_printf( &mp_plat_print, "  Aliases: audio_setup, audio_status\n" );
+        mp_printf( &mp_plat_print, "  enable/disable re-enumerate USB: this serial port drops and comes back\n\n" );
+    }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "NODES" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "Node Connections:\n\n" );
-        mp_printf( &mp_plat_print, "   connect(node1, node2)            - Connect two nodes\n" );
+        mp_printf( &mp_plat_print, "   connect(node1, node2, [dups])    - Connect two nodes (dups: -1 = config default)\n" );
         mp_printf( &mp_plat_print, "   disconnect(node1, node2)         - Disconnect nodes\n" );
         mp_printf( &mp_plat_print, "   is_connected(node1, node2)       - Check if nodes are connected\n" );
-        mp_printf( &mp_plat_print, "   nodes_clear()                    - Clear all connections\n\n" );
+        mp_printf( &mp_plat_print, "   nodes_clear()                    - Clear all connections\n" );
+        mp_printf( &mp_plat_print, "   fast_connect(node1, node2, [dups]) - Connect and route at once (lower latency)\n" );
+        mp_printf( &mp_plat_print, "   fast_disconnect(node1, node2)    - Disconnect and route at once\n\n" );
         mp_printf( &mp_plat_print, "         set node2 to -1 to disconnect everything connected to node1\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
@@ -4956,14 +5321,18 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   set_net_name(netNum, name)       - Set custom net name\n" );
         mp_printf( &mp_plat_print, "   get_net_color(netNum)            - Get net color as 0xRRGGBB\n" );
         mp_printf( &mp_plat_print, "   get_net_color_name(netNum)       - Get net color name\n" );
-        mp_printf( &mp_plat_print, "   set_net_color(netNum, color)     - Set net color by name or hex\n" );
+        mp_printf( &mp_plat_print, "   set_net_color(netNum, color)     - Set net color (name, hex, 0xRRGGBB, (r,g,b) or r,g,b)\n" );
         mp_printf( &mp_plat_print, "   set_net_color_hsv(netNum, h, [s], [v]) - Set by HSV (auto-detects range)\n" );
         mp_printf( &mp_plat_print, "   get_num_nets()                   - Get number of active nets\n" );
         mp_printf( &mp_plat_print, "   get_num_bridges()                - Get number of bridges\n" );
         mp_printf( &mp_plat_print, "   get_net_nodes(netNum)            - Get comma-separated node list\n" );
         mp_printf( &mp_plat_print, "   get_bridge(bridgeIdx)            - Get bridge info tuple\n" );
         mp_printf( &mp_plat_print, "   get_net_info(netNum)             - Get full net info as dict\n" );
-        mp_printf( &mp_plat_print, "   get_num_paths(include_duplicates=True) - Get number of paths (optionally exclude duplicates)\n" );
+        mp_printf( &mp_plat_print, "   get_num_paths([include_dups])    - Number of paths (pass False to exclude duplicates)\n" );
+        mp_printf( &mp_plat_print, "   get_all_nets()                   - List of get_net_info() dicts, one per active net\n" );
+        mp_printf( &mp_plat_print, "   get_path_info(pathIdx)           - Path as a dict (node1, node2, chips, x, y, duplicate ...)\n" );
+        mp_printf( &mp_plat_print, "   get_all_paths()                  - List of path dicts\n" );
+        mp_printf( &mp_plat_print, "   get_path_between(node1, node2)   - Path dict between two node numbers, None if none\n" );
         mp_printf( &mp_plat_print, "   get_node_voltage(node)           - Scanned node voltage (None if no data)\n" );
         mp_printf( &mp_plat_print, "   get_net_current(netNum)          - Net current dict (None if no data)\n" );
         mp_printf( &mp_plat_print, "   get_path_current(pathIdx)        - Signed path current in mA (None if no data)\n\n" );
@@ -4977,25 +5346,68 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   nodes_discard()                  - Discard unsaved changes\n" );
         mp_printf( &mp_plat_print, "   nodes_has_changes()              - Check for unsaved changes\n" );
         mp_printf( &mp_plat_print, "   switch_slot(slot)                - Switch to different slot (0-7)\n" );
-        mp_printf( &mp_plat_print, "   CURRENT_SLOT                     - Get current slot number\n\n" );
-        mp_printf( &mp_plat_print, "  Projects and parts (guided placement):\n" );
+        mp_printf( &mp_plat_print, "   CURRENT_SLOT()                   - Get current slot number\n\n" );
+        mp_printf( &mp_plat_print, "  Projects:\n" );
         mp_printf( &mp_plat_print, "   load_project(\"555\")              - Begin/reopen a RUN of 555: /projects/555/555_run.yaml\n" );
         mp_printf( &mp_plat_print, "        a NAME opens the project's one run file; anything with a '/' is a literal path\n" );
-        mp_printf( &mp_plat_print, "   place_part(name, row, pins_json) - Place a part, expand its pins to bridges (0 = ok)\n" );
-        mp_printf( &mp_plat_print, "   part_identify(r1, r2 [, r3])     - Electrically identify the isolated part on those rows\n" );
-        mp_printf( &mp_plat_print, "   part_fingerprint(base, w, gnd, vdd) - Unpowered ESD-clamp fingerprint of a dipN chip's pins\n" );
-        mp_printf( &mp_plat_print, "   part_vectors(base, w, gnd, vdd)  - Power the chip and run partdb truth-table vectors\n" );
+        mp_printf( &mp_plat_print, "   guide_progress()                 - Guided-placement step, -1 when no guide is loaded\n" );
+        mp_printf( &mp_plat_print, "   (placing and testing parts: help(\"PARTS\"))\n\n" );
+        mp_printf( &mp_plat_print, "  Context (controls persistence):\n" );
+        mp_printf( &mp_plat_print, "   context_toggle()                 - Toggle global/python mode\n" );
+        mp_printf( &mp_plat_print, "   context_get()                    - Get current mode name\n\n" );
+        mp_printf( &mp_plat_print, "  State and undo:\n" );
+        mp_printf( &mp_plat_print, "   get_state()                      - Board state as a JSON string\n" );
+        mp_printf( &mp_plat_print, "   set_state(json, [clear], [wokwi]) - Apply a JSON state (0 ok, -1 fail; clear default True)\n" );
+        mp_printf( &mp_plat_print, "        wokwi=True: json is a Wokwi diagram, or a path to one\n" );
+        mp_printf( &mp_plat_print, "   undo() / redo()                  - Step the edit history (True if it moved)\n" );
+        mp_printf( &mp_plat_print, "   history_position()               - Current position in the history\n" );
+        mp_printf( &mp_plat_print, "   history_size()                   - Number of history entries\n" );
+        mp_printf( &mp_plat_print, "   history_label([offset])          - Label of the entry offset from the current one\n" );
+        mp_printf( &mp_plat_print, "   history_jump(pos)                - Jump to a history position (True on success)\n" );
+        mp_printf( &mp_plat_print, "   history_snapshot()               - Record a snapshot now\n" );
+        mp_printf( &mp_plat_print, "   history_snapshot_count()         - Number of snapshots\n\n" );
+    }
+    jl_cycle_term_color( false, 100.0, 1 );
+    if ( strcmp( section_upper, "PARTS" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
+        mp_printf( &mp_plat_print, "Parts (what's on the board, and the parts tester):\n\n" );
+        mp_printf( &mp_plat_print, "  Placed parts:\n" );
+        mp_printf( &mp_plat_print, "   list_parts()                     - Placed parts as dicts (name, type, value, row, footprint, pins ...)\n" );
+        mp_printf( &mp_plat_print, "   partdb_place(id, rows)           - Place a part from the library; returns its name, None if refused\n" );
+        mp_printf( &mp_plat_print, "        rows: the row pin 1 is in (a DIP in the top half is the chip turned around),\n" );
+        mp_printf( &mp_plat_print, "        or a list - an axial part's two ends, or one row per pin of a SIP part\n" );
+        mp_printf( &mp_plat_print, "   place_part(name, row, pins_json) - Place a hand-made part, expand its pins to bridges (0 = ok)\n" );
         mp_printf( &mp_plat_print, "        optional: place_part(name, row, pins_json, footprint, type, value, part_id)\n" );
-        mp_printf( &mp_plat_print, "        part_id: DB identity - re-placing the same part_id at the same row UPDATES it\n" );
+        mp_printf( &mp_plat_print, "        part_id: library identity - re-placing the same part_id at the same row UPDATES it\n" );
         mp_printf( &mp_plat_print, "        pins_json: {\"A\": {\"pin\": 1, \"connect\": \"GND\"}, \"B\": {\"pin\": 2, \"connect\": 7}}\n" );
         mp_printf( &mp_plat_print, "        pin/offset place the leg, connect is a row or node name, class: signal|power|gnd|nc\n" );
         mp_printf( &mp_plat_print, "        footprint \"dip8\"/\"sip2\" (default: a SIP strip sized from the pins listed)\n" );
         mp_printf( &mp_plat_print, "   remove_part(name)                - Remove a part: bridges, net names and entry (0 = ok)\n" );
-        mp_printf( &mp_plat_print, "   list_parts()                     - Parts as dicts (name/type/value/row/footprint/placed/placement/pins)\n" );
-        mp_printf( &mp_plat_print, "   guide_progress()                 - Guided-placement step, -1 when no guide is loaded\n\n" );
-        mp_printf( &mp_plat_print, "  Context (controls persistence):\n" );
-        mp_printf( &mp_plat_print, "   context_toggle()                 - Toggle global/python mode\n" );
-        mp_printf( &mp_plat_print, "   context_get()                    - Get current mode name\n\n" );
+        mp_printf( &mp_plat_print, "   remove_part_pin(name, pin [, row]) - Take one leg off a part, the last leg takes the part (0 = ok)\n" );
+        mp_printf( &mp_plat_print, "   parts_clear()                    - Remove every part, returns how many\n\n" );
+        mp_printf( &mp_plat_print, "  The library:\n" );
+        mp_printf( &mp_plat_print, "   partdb_list([class])             - Ids in the library, all of them or one class:\n" );
+        mp_printf( &mp_plat_print, "        LOGIC ANALOG DISCRETE TRANSISTOR DISPLAY MODULE\n" );
+        mp_printf( &mp_plat_print, "   partdb_find(name)                - One part as a dict (pins, fingerprint, vec ...), or None\n" );
+        mp_printf( &mp_plat_print, "   partdb_i2c(addr)                 - Ids of the parts that answer at an I2C address\n\n" );
+        mp_printf( &mp_plat_print, "  The tester (V5 only; wiring on the rows is lifted while it measures, then put back):\n" );
+        mp_printf( &mp_plat_print, "   parts_scan([place [, wire]])     - Auto Scan as a dict: what it saw, with a 'found' list\n" );
+        mp_printf( &mp_plat_print, "        place=True adds what it finds (and powers chips to name them)\n" );
+        mp_printf( &mp_plat_print, "        wire=True wires a found LED display to GPIOs\n" );
+        mp_printf( &mp_plat_print, "   part_test(name [, assign])       - Test Part: re-measure a placed part, as a dict\n" );
+        mp_printf( &mp_plat_print, "   part_measure(r1, r2 [, r3])      - Identify the part on those rows, as a dict\n" );
+        mp_printf( &mp_plat_print, "   part_identify(r1, r2 [, r3])     - The same measurement as one line of text\n" );
+        mp_printf( &mp_plat_print, "   part_resistance(a, b)            - Ohms between two rows\n" );
+        mp_printf( &mp_plat_print, "   part_capacitance(a, b)           - Farads between two rows\n" );
+        mp_printf( &mp_plat_print, "   part_iv(a, b, mA [, v_max])      - Volts across the part at that current (up to 10 mA)\n\n" );
+        mp_printf( &mp_plat_print, "  Chips (a DIP across the middle: base = its lowest bottom-half row, w = pins per side):\n" );
+        mp_printf( &mp_plat_print, "   part_identify_chip(base, w [, gnd, vdd])\n" );
+        mp_printf( &mp_plat_print, "                                    - Find the supply pins, fingerprint it, run the library's vectors\n" );
+        mp_printf( &mp_plat_print, "   part_fingerprint(base, w, gnd, vdd) - Unpowered ESD-clamp fingerprint of the chip's pins\n" );
+        mp_printf( &mp_plat_print, "   part_vectors(base, w, gnd, vdd)  - Power the chip and run the library's truth tables\n" );
+        mp_printf( &mp_plat_print, "   part_run_vectors(base, w, gnd, vdd, in_pins, out_pins, steps [, supply [, rotated]])\n" );
+        mp_printf( &mp_plat_print, "                                    - Drive your own input steps, read back what the outputs did\n" );
+        mp_printf( &mp_plat_print, "        steps: a list of ints, bit i = the level on in_pins[i]; 'outputs' comes back the same\n" );
+        mp_printf( &mp_plat_print, "        part_identify_chip, part_vectors and part_run_vectors POWER the chip (5V or 3.3V)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "OLED" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
@@ -5003,7 +5415,22 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   oled_print(\"text\")               - Display text\n" );
         mp_printf( &mp_plat_print, "   oled_clear()                     - Clear display\n" );
         mp_printf( &mp_plat_print, "   oled_connect()                   - Connect OLED\n" );
-        mp_printf( &mp_plat_print, "   oled_disconnect()                - Disconnect OLED\n\n" );
+        mp_printf( &mp_plat_print, "   oled_disconnect()                - Disconnect OLED\n" );
+        mp_printf( &mp_plat_print, "   oled_show()                      - Push the drawing buffer to the display\n" );
+        mp_printf( &mp_plat_print, "   oled_set_text_size(size)         - Text size 0-2 (True if accepted)\n" );
+        mp_printf( &mp_plat_print, "   oled_get_text_size()             - Current text size\n" );
+        mp_printf( &mp_plat_print, "   oled_copy_print(enable)          - Mirror print() output on the OLED\n" );
+        mp_printf( &mp_plat_print, "   oled_get_fonts()                 - List of font names\n" );
+        mp_printf( &mp_plat_print, "   oled_set_font(name)              - Select a font (True if found)\n" );
+        mp_printf( &mp_plat_print, "   oled_get_current_font()          - Current font name\n" );
+        mp_printf( &mp_plat_print, "   oled_set_pixel(x, y, color)      - Set one pixel (True on success)\n" );
+        mp_printf( &mp_plat_print, "   oled_get_pixel(x, y)             - Read one pixel\n" );
+        mp_printf( &mp_plat_print, "   oled_load_bitmap(path)           - Load a bitmap file (True on success)\n" );
+        mp_printf( &mp_plat_print, "   oled_display_bitmap(x, y, w, h, [data]) - Draw bytes, or the loaded bitmap\n" );
+        mp_printf( &mp_plat_print, "   oled_show_bitmap_file(path, x, y) - Load and draw a bitmap file\n" );
+        mp_printf( &mp_plat_print, "   oled_get_framebuffer()           - Framebuffer as bytes (None if no OLED)\n" );
+        mp_printf( &mp_plat_print, "   oled_set_framebuffer(data)       - Replace the framebuffer (True on success)\n" );
+        mp_printf( &mp_plat_print, "   oled_get_framebuffer_size()      - (width, height, bytes)\n\n" );
         mp_printf( &mp_plat_print, "OLED Layout (retained screens, live-updating):\n\n" );
         mp_printf( &mp_plat_print, "   from oledgui import Screen, Text, Rect, set_var\n" );
         mp_printf( &mp_plat_print, "   s = Screen()\n" );
@@ -5011,8 +5438,31 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   s.show()                         - make it the active display\n" );
         mp_printf( &mp_plat_print, "   set_var(\"name\", value)           - push a live {name} value\n" );
         mp_printf( &mp_plat_print, "   s.save(\"layout\")                 - save to /screens/layout.json\n\n" );
-        mp_printf( &mp_plat_print, "   Tokens: {adc:N} {gpio:N} {dac:N} {uptime} {freemem} {undo}\n" );
-        mp_printf( &mp_plat_print, "   Flat API: oled_screen/oled_add_text/oled_add_shape/oled_set\n\n" );
+        mp_printf( &mp_plat_print, "   Tokens: {adc:N} {gpio:N} {dac:N} {uptime} {millis} {freemem} {undo}\n" );
+        mp_printf( &mp_plat_print, "   Flat API: oled_screen/oled_add_text/oled_add_shape/oled_set\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_show(s, [persist])   - Show a screen (persist: stays as the idle display)\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_hide()               - Take the screen down and blank the panel\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_clear(s)             - Remove a screen's elements\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_free(s)              - Free a screen handle\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_reset()              - Free every screen and blank the panel\n" );
+        mp_printf( &mp_plat_print, "   oled_set_var(name, value)        - Push a live {name} value\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_save(s, name)        - Save a screen (True on success)\n" );
+        mp_printf( &mp_plat_print, "   oled_screen_load(name)           - Load a saved screen, returns its handle\n\n" );
+    }
+        jl_cycle_term_color( false, 100.0, 1 );
+    if ( strcmp( section_upper, "OVERLAY" ) == 0 || strcmp( section_upper, "OVERLAYS" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
+        mp_printf( &mp_plat_print, "Breadboard LED Overlays:\n\n" );
+        mp_printf( &mp_plat_print, "   overlay_set(name, x, y, height, width, colors)\n" );
+        mp_printf( &mp_plat_print, "                                    - Draw a named block of LEDs; returns its slot, -1 if refused\n" );
+        mp_printf( &mp_plat_print, "        colors: height*width 0xRRGGBB ints, a flat list or a list of rows\n" );
+        mp_printf( &mp_plat_print, "   overlay_set_pixel(x, y, color)   - Set one LED\n" );
+        mp_printf( &mp_plat_print, "   overlay_clear(name)              - Remove an overlay (1 if found, 0 if not)\n" );
+        mp_printf( &mp_plat_print, "   overlay_clear_all()              - Remove every overlay\n" );
+        mp_printf( &mp_plat_print, "   overlay_shift(name, dx, dy)      - Move an overlay by dx, dy (wraps around)\n" );
+        mp_printf( &mp_plat_print, "   overlay_place(name, x, y)        - Move an overlay to x, y\n" );
+        mp_printf( &mp_plat_print, "   overlay_count()                  - Number of active overlays\n" );
+        mp_printf( &mp_plat_print, "   overlay_serialize()              - All overlays as YAML text\n\n" );
+        mp_printf( &mp_plat_print, "             x: column 1-30, y: row 1-10\n\n" );
     }
 
     jl_cycle_term_color( false, 100.0, 1 );
@@ -5024,17 +5474,22 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   probe_read_nonblocking()                   - Check probe immediately (explicit)\n" );
         mp_printf( &mp_plat_print, "   get_button([blocking], [consume])          - Get button (blocking=True, consume=False)\n" );
         mp_printf( &mp_plat_print, "   probe_button([blocking], [consume])        - Get button (blocking=True, consume=False)\n" );
-        mp_printf( &mp_plat_print, "   check_button([consume])                    - Check button non-blocking (consume=False)\n" );
+        mp_printf( &mp_plat_print, "   check_button()                             - Check button non-blocking (never consumes)\n" );
         mp_printf( &mp_plat_print, "   probe_button_blocking([consume])           - Wait for button (consume=False)\n" );
-        mp_printf( &mp_plat_print, "   probe_button_nonblocking([consume])        - Check button immediate (consume=False)\n\n" );
+        mp_printf( &mp_plat_print, "   probe_button_nonblocking([consume])        - Check button immediate (consume=False)\n" );
+        mp_printf( &mp_plat_print, "   probe_tap(node)                            - Simulate a probe touch on node (~1.2 s; 0 cancels)\n" );
+        mp_printf( &mp_plat_print, "   probe_autoconnect([on])                    - Get/set probe auto-connect (set lasts until reboot)\n\n" );
+        mp_printf( &mp_plat_print, "  Aliases: probe_wait, wait_probe, probe_touch, wait_touch (= probe_read_blocking)\n" );
+        mp_printf( &mp_plat_print, "           button_read, read_button (= get_button), button_check (= check_button)\n\n" );
         mp_printf( &mp_plat_print, "  consume=False (default): Holding button returns same state (continuous control)\n" );
-        mp_printf( &mp_plat_print, "  consume=True: Each press detected once (one-shot detection)\n\n" );
+        mp_printf( &mp_plat_print, "  consume=True: Each press detected once (one-shot detection)\n" );
+        mp_printf( &mp_plat_print, "  Blocking with consume=False returns at once while held; consume=True waits for a new press\n\n" );
         mp_printf( &mp_plat_print, "  Probe Switch Functions:\n" );
         mp_printf( &mp_plat_print, "   get_switch_position()                      - Get current switch position\n" );
         mp_printf( &mp_plat_print, "   set_switch_position(pos)                   - Set switch position manually\n" );
         mp_printf( &mp_plat_print, "   check_switch_position()                    - Check switch via current sensing\n\n" );
         mp_printf( &mp_plat_print, "       Touch returns: ProbePad object (1-60, D13_PAD, TOP_RAIL_PAD, LOGO_PAD_TOP, etc.)\n" );
-        mp_printf( &mp_plat_print, "       Button returns: CONNECT, REMOVE, or NONE (front=connect, rear=remove)\n" );
+        mp_printf( &mp_plat_print, "       Button returns: BUTTON_CONNECT, BUTTON_REMOVE or BUTTON_NONE (front=connect, rear=remove)\n" );
         mp_printf( &mp_plat_print, "       Switch returns: SWITCH_MEASURE (0), SWITCH_SELECT (1), SWITCH_UNKNOWN (-1)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
@@ -5044,20 +5499,24 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "   clickwheel_reset_position()                - Reset position to 0\n" );
         mp_printf( &mp_plat_print, "   clickwheel_get_direction([consume=True])   - Get direction event\n" );
         mp_printf( &mp_plat_print, "   clickwheel_get_button()                    - Get button state\n" );
-        mp_printf( &mp_plat_print, "   clickwheel_is_initialized()                - Check if clickwheel is ready\n\n" );
+        mp_printf( &mp_plat_print, "   clickwheel_is_initialized()                - Check if clickwheel is ready\n" );
+        mp_printf( &mp_plat_print, "   clickwheel_up([clicks])                    - Simulate one step up (clicks is ignored)\n" );
+        mp_printf( &mp_plat_print, "   clickwheel_down([clicks])                  - Simulate one step down (clicks is ignored)\n" );
+        mp_printf( &mp_plat_print, "   clickwheel_press()                         - Simulate a click\n\n" );
         mp_printf( &mp_plat_print, "  consume=True (default): Direction cleared after reading (one-shot detection)\n" );
         mp_printf( &mp_plat_print, "  consume=False: Direction persists until consumed (can read multiple times)\n\n" );
         mp_printf( &mp_plat_print, "  Direction returns: CLICKWHEEL_NONE (0), CLICKWHEEL_UP (1), CLICKWHEEL_DOWN (2)\n" );
         mp_printf( &mp_plat_print, "  Button returns: CLICKWHEEL_IDLE (0), CLICKWHEEL_PRESSED (1), CLICKWHEEL_HELD (2),\n" );
-        mp_printf( &mp_plat_print, "                  CLICKWHEEL_RELEASED (3)\n" );
+        mp_printf( &mp_plat_print, "                  CLICKWHEEL_RELEASED (3), 5 = long hold, 6 = medium hold (no constants)\n" );
         mp_printf( &mp_plat_print, "  CLICKWHEEL_DOUBLECLICKED (4) is reserved and NEVER returned - the encoder\n" );
-        mp_printf( &mp_plat_print, "  has no double-click gesture. Two fast presses are two ordinary clicks.\n\n" );
+        mp_printf( &mp_plat_print, "  has no double-click gesture. Two fast presses are two ordinary clicks.\n" );
+        mp_printf( &mp_plat_print, "  Holding the wheel ~3 s interrupts a running script (KeyboardInterrupt)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "STATUS" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "Status:\n\n" );
         mp_printf( &mp_plat_print, "   print_bridges()                  - Print all bridges\n" );
-        mp_printf( &mp_plat_print, "   print_paths()                    - Print path between nodes\n" );
+        mp_printf( &mp_plat_print, "   print_paths()                    - Print all paths (same as print_bridges)\n" );
         mp_printf( &mp_plat_print, "   print_crossbars()                - Print crossbar array\n" );
         mp_printf( &mp_plat_print, "   print_nets()                     - Print nets\n" );
         mp_printf( &mp_plat_print, "   print_chip_status()              - Print chip status\n\n" );
@@ -5065,27 +5524,49 @@ void jl_help_section( const char* section ) {
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "FILESYSTEM" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "Filesystem:\n\n" );
-        mp_printf( &mp_plat_print, "  jfs.open(path, mode)              - Open file\n" );
-        mp_printf( &mp_plat_print, "  jfs.read(file, size)              - Read from file\n" );
+        mp_printf( &mp_plat_print, "  jfs.open(path, [mode])            - Open file (mode default \"r\"), returns a file object\n" );
+        mp_printf( &mp_plat_print, "  jfs.read(file, [size])            - Read from file (default 1024 bytes)\n" );
         mp_printf( &mp_plat_print, "  jfs.write(file, data)             - Write to file\n" );
         mp_printf( &mp_plat_print, "  jfs.close(file)                   - Close file\n" );
+        mp_printf( &mp_plat_print, "  jfs.seek(file, offset, [whence])  - Move position (jfs.SEEK_SET/SEEK_CUR/SEEK_END)\n" );
+        mp_printf( &mp_plat_print, "  jfs.tell(file) / jfs.size(file)   - Position / file size\n" );
+        mp_printf( &mp_plat_print, "  jfs.available(file)               - Bytes left to read\n" );
         mp_printf( &mp_plat_print, "  jfs.exists(path)                  - Check if file exists\n" );
         mp_printf( &mp_plat_print, "  jfs.listdir(path)                 - List directory\n" );
         mp_printf( &mp_plat_print, "  jfs.mkdir(path)                   - Create directory\n" );
+        mp_printf( &mp_plat_print, "  jfs.rmdir(path)                   - Remove directory\n" );
         mp_printf( &mp_plat_print, "  jfs.remove(path)                  - Remove file\n" );
         mp_printf( &mp_plat_print, "  jfs.rename(from, to)              - Rename file\n" );
+        mp_printf( &mp_plat_print, "  jfs.stat(path)                    - os.stat-style tuple (size at [6])\n" );
         mp_printf( &mp_plat_print, "  jfs.info()                        - Get filesystem info\n\n" );
+        mp_printf( &mp_plat_print, "  File objects: f.read() f.write() f.print() f.seek() f.tell() f.size() f.flush() f.close()\n" );
+        mp_printf( &mp_plat_print, "  'with jfs.open(path) as f:' closes the file for you\n\n" );
+        mp_printf( &mp_plat_print, "  Shortcuts:\n" );
+        mp_printf( &mp_plat_print, "  fs_read(path)                     - Whole file as a string (None if missing; up to 4 KB)\n" );
+        mp_printf( &mp_plat_print, "  fs_write(path, text)              - Write a file (True on success)\n" );
+        mp_printf( &mp_plat_print, "  fs_exists(path)                   - True if the path exists\n" );
+        mp_printf( &mp_plat_print, "  fs_listdir(path)                  - List of names in a directory\n" );
+        mp_printf( &mp_plat_print, "  fs_cwd()                          - Current directory\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "MISC" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
         mp_printf( &mp_plat_print, "Misc:\n\n" );
         mp_printf( &mp_plat_print, "   arduino_reset()                  - Reset Arduino\n" );
-        mp_printf( &mp_plat_print, "   run_app(appName)                 - Run built-in app\n" );
+        mp_printf( &mp_plat_print, "   run_app(appName)                 - Run a built-in app by menu name, e.g. \"I2C Scan\", \"File Manager\"\n" );
+        mp_printf( &mp_plat_print, "        names are case- and spacing-insensitive\n" );
         mp_printf( &mp_plat_print, "   pause_core2(pause)               - Pause/unpause Core2 (True/False)\n" );
-        mp_printf( &mp_plat_print, "   send_raw(chip, x, y, set)        - Send raw data to crossbar chip\n" );
+        mp_printf( &mp_plat_print, "   send_raw(chip, x, y, [set=1])    - Set/clear one crosspoint (chip 0-11 or 'A'-'L', x 0-15, y 0-7)\n" );
         mp_printf( &mp_plat_print, "   force_service(name)              - Force run a specific service (e.g., \"ProbeButton\")\n" );
         mp_printf( &mp_plat_print, "   force_service_by_index(idx)      - Force run service by index (faster)\n" );
-        mp_printf( &mp_plat_print, "   get_service_index(name)          - Get service index by name (cache for fast calls)\n\n" );
+        mp_printf( &mp_plat_print, "   get_service_index(name)          - Get service index by name (cache for fast calls)\n" );
+        mp_printf( &mp_plat_print, "   bg_start(callback, [interval_ms]) - Call callback(ms) in the background\n" );
+        mp_printf( &mp_plat_print, "        interval_ms default 50, minimum 10; a callback that raises is stopped\n" );
+        mp_printf( &mp_plat_print, "   bg_stop()                        - Stop the background callback\n" );
+        mp_printf( &mp_plat_print, "   bg_active()                      - True if a background callback is set\n" );
+        mp_printf( &mp_plat_print, "   change_terminal_color([color], [flush])\n" );
+        mp_printf( &mp_plat_print, "                                    - 256-color terminal text color (-1 or none: reset)\n" );
+        mp_printf( &mp_plat_print, "   cycle_term_color([reset], [step], [flush]) - Step the terminal text color\n" );
+        mp_printf( &mp_plat_print, "   nodes_help()                     - Node names reference (numbers, names, constants)\n\n" );
     }
     jl_cycle_term_color( false, 100.0, 1 );
     if ( strcmp( section_upper, "EXAMPLES" ) == 0 || strcmp( section_upper, "ALL" ) == 0 ) {
@@ -5100,7 +5581,7 @@ void jl_help_section( const char* section ) {
         mp_printf( &mp_plat_print, "  set_gpio(1, True)                          # Set GPIO pin high\n" );
         mp_printf( &mp_plat_print, "  pwm(1, 1000, 0.5)                          # 1kHz PWM, 50%% duty\n" );
         mp_printf( &mp_plat_print, "  wavegen_set_wave(SINE); wavegen_start()    # Start sine wave\n" );
-        mp_printf( &mp_plat_print, "  set_net_color(0, \"red\")                    # Color net 0 red\n" );
+        mp_printf( &mp_plat_print, "  set_net_color(6, \"red\")                    # Color net 6 red\n" );
         mp_printf( &mp_plat_print, "  set_net_color_hsv(1, 0.5)                  # Cyan net 1 (HSV hue)\n" );
         mp_printf( &mp_plat_print, "  nodes_save()                               # Save current connections\n" );
         mp_printf( &mp_plat_print, "  pad = probe_read()                         # Wait for probe touch\n" );
@@ -5113,6 +5594,9 @@ void jl_help_section( const char* section ) {
          strcmp( section_upper, "WAVEGEN" ) != 0 && strcmp( section_upper, "INA" ) != 0 &&
          strcmp( section_upper, "NODES" ) != 0 && strcmp( section_upper, "NETS" ) != 0 &&
          strcmp( section_upper, "SLOTS" ) != 0 && strcmp( section_upper, "OLED" ) != 0 &&
+         strcmp( section_upper, "PARTS" ) != 0 &&
+         strcmp( section_upper, "AUDIO" ) != 0 && strcmp( section_upper, "OVERLAY" ) != 0 &&
+         strcmp( section_upper, "OVERLAYS" ) != 0 &&
          strcmp( section_upper, "PROBE" ) != 0 && strcmp( section_upper, "CLICKWHEEL" ) != 0 &&
          strcmp( section_upper, "ENCODER" ) != 0 && strcmp( section_upper, "STATUS" ) != 0 &&
          strcmp( section_upper, "FILESYSTEM" ) != 0 &&
@@ -6324,9 +6808,48 @@ MP_REGISTER_MODULE( MP_QSTR_jfs, jfs_user_cmodule );
 
 // get_state() -> String
 static mp_obj_t mp_jl_get_state( void ) {
-    return mp_obj_new_str( jl_get_state( ), strlen( jl_get_state( ) ) );
+    // One call. jl_get_state() rebuilds its static String every time, so the
+    // old `mp_obj_new_str( jl_get_state( ), strlen( jl_get_state( ) ) )` kept
+    // the pointer from the first call while the second call freed that buffer
+    // (the compiler emits the calls in that order). The string was then built
+    // from freed memory: when malloc had put its free-list links there, the
+    // first bytes were pointers and get_state() raised UnicodeError every time.
+    const char* state = jl_get_state( );
+    return mp_obj_new_str( state, strlen( state ) );
 }
 static MP_DEFINE_CONST_FUN_OBJ_0( jl_get_state_obj, mp_jl_get_state );
+
+// mem_report() -> None, mem_status() -> dict. One table in the firmware
+// (jl_mem_status_item, Python_Proper.cpp) feeds both.
+int jl_mem_status_item( int index, const char** key, long* value );
+void jl_mem_report( void ( *line )( const char* text, void* ctx ), void* ctx );
+
+static void mp_jl_mem_report_line( const char* text, void* ctx ) {
+    (void)ctx;
+    mp_printf( &mp_plat_print, "%s\n", text );
+}
+
+static mp_obj_t mp_jl_mem_report( void ) {
+    jl_mem_report( mp_jl_mem_report_line, NULL );
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0( jl_mem_report_obj, mp_jl_mem_report );
+
+static mp_obj_t mp_jl_mem_status( void ) {
+    mp_obj_t d = mp_obj_new_dict( 20 );
+    const char* key = NULL;
+    long value = 0;
+    for ( int i = 0; jl_mem_status_item( i, &key, &value ); i++ ) {
+        mp_obj_t v = ( strncmp( key, "cfg_heap_grow", 13 ) == 0 || strncmp( key, "cfg_editor_reserve", 18 ) == 0 ||
+                       strncmp( key, "cfg_run_boot_py", 15 ) == 0 || strncmp( key, "cfg_pause_net_scan", 18 ) == 0 ||
+                       strcmp( key, "psram" ) == 0 )
+                         ? mp_obj_new_bool( value != 0 )
+                         : mp_obj_new_int( value );
+        mp_obj_dict_store( d, mp_obj_new_str( key, strlen( key ) ), v );
+    }
+    return d;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0( jl_mem_status_obj, mp_jl_mem_status );
 
 // set_state(json, clear_first=True, from_wokwi=False) -> int
 // If `from_wokwi` is true the first argument may be a board-filepath or
@@ -6902,6 +7425,22 @@ static const mp_rom_map_elem_t jumperless_module_globals_table[] = {
     { MP_ROM_QSTR( MP_QSTR_part_vectors ), MP_ROM_PTR( &jl_part_vectors_obj ) },
     { MP_ROM_QSTR( MP_QSTR_remove_part ), MP_ROM_PTR( &jl_remove_part_obj ) },
     { MP_ROM_QSTR( MP_QSTR_list_parts ), MP_ROM_PTR( &jl_list_parts_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_remove_part_pin ), MP_ROM_PTR( &jl_remove_part_pin_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_parts_clear ), MP_ROM_PTR( &jl_parts_clear_obj ) },
+    // Parts library
+    { MP_ROM_QSTR( MP_QSTR_partdb_find ), MP_ROM_PTR( &jl_partdb_find_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_partdb_list ), MP_ROM_PTR( &jl_partdb_list_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_partdb_i2c ), MP_ROM_PTR( &jl_partdb_i2c_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_partdb_place ), MP_ROM_PTR( &jl_partdb_place_obj ) },
+    // Parts tester
+    { MP_ROM_QSTR( MP_QSTR_parts_scan ), MP_ROM_PTR( &jl_parts_scan_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_test ), MP_ROM_PTR( &jl_part_test_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_measure ), MP_ROM_PTR( &jl_part_measure_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_resistance ), MP_ROM_PTR( &jl_part_resistance_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_capacitance ), MP_ROM_PTR( &jl_part_capacitance_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_iv ), MP_ROM_PTR( &jl_part_iv_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_identify_chip ), MP_ROM_PTR( &jl_part_identify_chip_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_part_run_vectors ), MP_ROM_PTR( &jl_part_run_vectors_obj ) },
     { MP_ROM_QSTR( MP_QSTR_guide_progress ), MP_ROM_PTR( &jl_guide_progress_obj ) },
 
     // Background callback (ticked by MpBackgroundService after the script ends)
@@ -6910,6 +7449,8 @@ static const mp_rom_map_elem_t jumperless_module_globals_table[] = {
     { MP_ROM_QSTR( MP_QSTR_bg_active ), MP_ROM_PTR( &jl_bg_active_obj ) },
 
     { MP_ROM_QSTR( MP_QSTR_get_state ), MP_ROM_PTR( &jl_get_state_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_mem_report ), MP_ROM_PTR( &jl_mem_report_obj ) },
+    { MP_ROM_QSTR( MP_QSTR_mem_status ), MP_ROM_PTR( &jl_mem_status_obj ) },
     { MP_ROM_QSTR( MP_QSTR_set_state ), MP_ROM_PTR( &jl_set_state_obj ) },
     { MP_ROM_QSTR( MP_QSTR_nodes_clear ), MP_ROM_PTR( &jl_nodes_clear_obj ) },
 

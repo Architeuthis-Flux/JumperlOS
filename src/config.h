@@ -160,6 +160,8 @@
     "What the wheel passes between the last row and the first, on the OLED: off (the Jumperless logo), on (live board status pages), logo (the pages plus the startup logo).") \
   X(clickwheel, part_walk, INT, 1, 0, 2, 1, partWalkTable, HOOK_NONE, JLC_NONE, \
     "How the wheel walks a placed part's pins: off (this side only, then move on), z (across to the far corner, the wheel keeps its direction), pin_order (round the part by pin number).") \
+  X(clickwheel, pwm_freq_entry, INT, 0, 0, 1, 1, pwmFreqEntryTable, HOOK_NONE, JLC_NONE, \
+    "How the wheel sets a GPIO's PWM frequency: scroll (turn it, a faster turn takes bigger steps) or digits (turn picks 0-9, a click adds a digit, a hold sets it).") \
   X(clickwheel, fx_type, INT, 8, 0, 9, 1, menuFxTypeTable, HOOK_MENU_FX, JLC_NONE, \
     "Menu frame transition style on the breadboard LEDs (glow, sparkle, dither, wipe...).") \
   X(clickwheel, fx_duration_ms, INT, 160, 0, 1000, 15, nullptr, HOOK_MENU_FX, JLC_NONE, \
@@ -440,6 +442,27 @@
   X(usb_audio, dc_block, BOOL, true, 0, 0, 0, nullptr, HOOK_NONE, JLC_BOOT_ONLY, \
     "High-pass the stream to remove DC offset.")
 
+// --- [micropython] ---------------------------------------------------------
+// How much RAM MicroPython takes and what it does to the rest of the board
+// while a script runs. The heap keys apply the next time MicroPython starts
+// (a soft reset does not re-read them; a board reboot or `python` restart
+// does). jumperless.mem_report() and the memory debug page show the result.
+// The default first-area size is the board's own (32 KB V5, 28 KB OG): see
+// MICROPY_HEAP_SIZE in JumperlessDefines.h for why.
+#define JL_CFG_MICROPYTHON(X) \
+  X(micropython, heap_kb, INT, (MICROPY_HEAP_SIZE / 1024), 16, 96, 4, nullptr, HOOK_NONE, JLC_NONE, \
+    "KB of heap MicroPython starts with on a board without PSRAM. With heap_grow on it grows from here; with it off this is the whole heap. Applies when MicroPython next starts.") \
+  X(micropython, heap_grow, BOOL, true, 0, 0, 0, nullptr, HOOK_NONE, JLC_NONE, \
+    "Let the heap take more RAM when a script needs it and hand it back when it empties or on a soft reset (V5 without PSRAM only).") \
+  X(micropython, heap_max_kb, INT, 0, 0, 256, 8, nullptr, HOOK_NONE, JLC_NONE, \
+    "Upper limit in KB for the whole heap while growing; 0 = whatever the board can spare.") \
+  X(micropython, editor_reserve, BOOL, true, 0, 0, 0, nullptr, HOOK_NONE, JLC_NONE, \
+    "Keep 24 KB out of the heap's reach for the text editor's buffer. Off gives scripts that RAM; the editor then opens in its slower low-memory mode if a script has taken it.") \
+  X(micropython, run_boot_py, BOOL, true, 0, 0, 0, nullptr, HOOK_NONE, JLC_NONE, \
+    "Run boot.py from /python_scripts when MicroPython starts.") \
+  X(micropython, pause_net_scan, BOOL, false, 0, 0, 0, nullptr, HOOK_NONE, JLC_NONE, \
+    "Pause the background voltage/current scan (the marching ants) while a script is running, so its ADC taps cannot land in the middle of a script's own measurements.")
+
 // Every section list, in file/print order. [config] (the firmware_version
 // stamp) is virtual - printed from the running firmware, parsed only for the
 // version check - so it is not in this list.
@@ -462,7 +485,8 @@
   JL_CFG_SERIAL_2(X) \
   JL_CFG_TOP_OLED(X) \
   JL_CFG_USB_CDC(X) \
-  JL_CFG_USB_AUDIO(X)
+  JL_CFG_USB_AUDIO(X) \
+  JL_CFG_MICROPYTHON(X)
 
 // ---------------------------------------------------------------------------
 // Struct generation. One field per X() line, initialized to its default.
@@ -504,6 +528,7 @@ struct config {
     struct top_oled    { JL_CFG_TOP_OLED(JL_XFIELD) }    top_oled;
     struct usb_cdc     { JL_CFG_USB_CDC(JL_XFIELD) }     usb_cdc;
     struct usb_audio   { JL_CFG_USB_AUDIO(JL_XFIELD) }   usb_audio;
+    struct micropython { JL_CFG_MICROPYTHON(JL_XFIELD) } micropython;
 };
 
 // The MEASURE-mode tip drive (probe.measure_voltage) may only sit near 3.3 V:

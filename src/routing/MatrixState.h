@@ -52,17 +52,32 @@ enum pathType {BBtoBB, BBtoNANO, NANOtoNANO, BBtoSF, NANOtoSF, BBtoBBL, NANOtoBB
 
 enum nodeType {BB, NANO, SF, BBL};
 
+// Storage type for every number a path holds. They are all small: node ids
+// (1..199), net numbers (< MAX_NETS), chips (0..11), crossbar X/Y (0..15), the
+// candidate chips, a 0/1/2 duplicate marker, and -1 for "unset" (the tables
+// are cleared with memset(-1), which is -1 at any width). As plain int the
+// 128-entry path table was 16.4 KB of globalState, three quarters of it sign
+// extension; at 16 bits it is 8.7 KB. Arithmetic is unchanged - these promote
+// to int in every expression - so the only thing that could differ is a value
+// that does not fit, and nothing in the routers produces one.
+// -DJL_PATH_INT=int puts it back, which is how test/test_routing_v5 proves the
+// two widths route identically (and the quick way to rule this out on a board).
+#ifndef JL_PATH_INT
+#define JL_PATH_INT int16_t
+#endif
+typedef JL_PATH_INT pathInt;
+
 struct pathStruct{
 
-  int node1; //these are the rows or nano header pins to connect
-  int node2;
-  int net; 
+  pathInt node1; //these are the rows or nano header pins to connect
+  pathInt node2;
+  pathInt net; 
 
-  int chip[4];
-  int x[6];
-  int y[6];
-  int candidates[3][3]; //[node][candidate]
-  int altPathNeeded;
+  pathInt chip[4];
+  pathInt x[6];
+  pathInt y[6];
+  pathInt candidates[3][3]; //[node][candidate]
+  pathInt altPathNeeded;
   enum pathType pathType;
   enum nodeType nodeType[3];
   bool sameChip;
@@ -77,7 +92,7 @@ struct pathStruct{
 
 
 
-  int duplicate = 0; // the "parent" path if 1, the "child" path if 2, 0 if not a duplicate
+  pathInt duplicate = 0; // the "parent" path if 1, the "child" path if 2, 0 if not a duplicate
 
 };
 
@@ -92,9 +107,9 @@ bool isConnectable(int node);
 bool connectionAllowed(int node1, int node2);
 // NOTE: path[] array is now defined via macro (see below)
 
-extern int globalDoNotIntersects[60][2];
+extern const int globalDoNotIntersects[60][2];
 
-extern char *netNameConstants[MAX_NETS];
+extern char* const netNameConstants[MAX_NETS];
 
 extern const int bbNodesToChip[62];
 
@@ -129,9 +144,9 @@ struct nodeStruct{
 
 extern struct nodeStruct nodeNames[30];
 
-extern const char *connectionNamesX[12][16];
+extern const char* const connectionNamesX[12][16];
 
-extern const char *connectionNamesY[12][8];
+extern const char* const connectionNamesY[12][8];
 
 char* xName(int chip, int x);
 
