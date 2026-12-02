@@ -2195,6 +2195,18 @@ void applyGpioSettingsFromConfig(void) {
     }
 }
 
+// Whose BCD range it is. One picked in Range (Start + Width) is the user's and
+// is kept as picked. Any other - defined on first open, snapped to Routed, or
+// loaded with a state - follows the wiring, and is worked out again from the
+// routed pins every time the counter opens (Kevin, 2026-12-01: 7 GPIOs wired,
+// the counter still on the 3 that were wired when it was first opened). RAM
+// only, so after a reboot the range is automatic again. Cleared in
+// applyStateGpioToHardware(), which is every loaded state: a slot load, and
+// also the end of a preview, the exit from an app's temporary slot and a slot
+// delete. A config.txt save does NOT clear it (that one goes through
+// applyGpioSettingsFromConfig()).
+static bool s_bcdRangeByHand = false;
+
 // The applyStateToHardware() GPIO loop (routing/States.cpp), moved here
 // verbatim so the central guard covers it - it was the 19th scattered
 // OG_JUMPERLESS block, wrapping a fourth copy of the config->hardware apply
@@ -2207,6 +2219,7 @@ void applyGpioSettingsFromConfig(void) {
 //     the slot's saved high/low instead of forcing "starts low"
 // (Closest relative is setGPIO(), minus its PWM/Python skips.)
 void applyStateGpioToHardware(void) {
+    s_bcdRangeByHand = false; // the range that came with this state follows the wiring
     if ( routableGpioAbsent( ) ) {
         return;
     }
@@ -2421,6 +2434,16 @@ bool routableGpioAvailable( int idx, const char** ownerOut ) {
 // even make decimal an option, just 0-F"). The name stays because the
 // feature, the config keys and the pad actions are all called BCD.
 // ============================================================================
+
+// The pins the counter should have when it opens, from what is stored and
+// what is routed now. 0 = nothing stored and nothing routed: the caller
+// picks a free run.
+static int bcdRangeOnOpen( int stored, int routed, bool byHand ) {
+    if ( stored != 0 && byHand ) {
+        return stored;
+    }
+    return routed != 0 ? routed : stored;
+}
 
 // Pins in a mask (mask semantics: bit i = gpioDef index i, 10 pins total).
 static int bcdPinCount( int mask ) {
@@ -2794,6 +2817,21 @@ bool bcdSelfCheck( Stream* out ) {
     report( "legacy start 2 width 4 -> mask 0b0111100",
             (int)( ( ( ( 1u << 4 ) - 1 ) << 2 ) & 0x3FFu ) == 0x03C );
 
+    // The range on open: an automatic range follows the routed pins, a
+    // hand-picked one is kept, and with nothing routed what is stored stays.
+    report( "open: auto range 0b111, 7 routed -> the 7 routed",
+            bcdRangeOnOpen( 0x007, 0x07F, false ) == 0x07F );
+    report( "open: hand-picked 0b111, 7 routed -> stays 0b111",
+            bcdRangeOnOpen( 0x007, 0x07F, true ) == 0x007 );
+    report( "open: auto range, a pin unrouted -> shrinks to the routed",
+            bcdRangeOnOpen( 0x07F, 0x00D, false ) == 0x00D );
+    report( "open: nothing stored, 3 routed -> the 3 routed",
+            bcdRangeOnOpen( 0, 0x007, false ) == 0x007 );
+    report( "open: auto range, nothing routed -> keeps what it has",
+            bcdRangeOnOpen( 0x00F, 0, false ) == 0x00F );
+    report( "open: nothing stored, nothing routed -> 0 (pick a free run)",
+            bcdRangeOnOpen( 0, 0, false ) == 0 && bcdRangeOnOpen( 0, 0, true ) == 0 );
+
     out->println( allPass ? "bcdSelfCheck: ALL PASS" : "bcdSelfCheck: FAILURES" );
     return allPass;
 }
@@ -2947,21 +2985,30 @@ static void bcdFormatMask( int mask, char* buf, size_t bufLen ) {
 // (already-configured counts as success), false when no pin is claimable
 // at all.
 static bool bcdEnsureRange( int preferredStart ) {
-    if ( globalState.config.bcdPins != 0 ) {
-        return true;
-    }
+    int stored = globalState.config.bcdPins;
 
     // Every routed claimable pin (gpioDef index i reads gpioNet[i] - the
     // routable bank occupies gpioNet slots 0-9 in gpioDef order).
-    int mask = 0;
+    int routed = 0;
     for ( int idx = 0; idx <= 9; idx++ ) {
         if ( gpioNet[ idx ] > 0 && bcdPinClaimable( idx ) ) {
-            mask |= ( 1 << idx );
+            routed |= ( 1 << idx );
         }
     }
+    int mask = bcdRangeOnOpen( stored, routed, s_bcdRangeByHand );
     if ( mask != 0 ) {
-        globalState.setBcdPins( mask ); // wraps the stored value in range
-        bcdApply( false ); // drive the fresh range NOW - a claimed-but-undriven mask persisted as inputs and every later load flipped them to outputs silently
+        if ( mask != stored ) {
+            s_bcdRangeByHand = false;
+            globalState.setBcdPins( mask ); // wraps the stored value in range
+            if ( stored != 0 ) {
+                // The range moved under a counter that was already on some
+                // of these pins: keep what the pins hold (the same "start
+                // from the pins" rule bcdAdjust applies), so widening the
+                // range never changes a level.
+                globalState.setBcdValue( bcdReadValue( ) );
+            }
+            bcdApply( false ); // drive the fresh range NOW - a claimed-but-undriven mask persisted as inputs and every later load flipped them to outputs silently
+        }
         return true;
     }
 
@@ -2991,6 +3038,7 @@ static bool bcdEnsureRange( int preferredStart ) {
     if ( width < 1 ) {
         width = 1; // start itself was claimable
     }
+    s_bcdRangeByHand = false;
     globalState.setBcdPins(
         (int)( ( ( ( 1u << width ) - 1 ) << start ) & 0x3FFu ) );
     return true;
@@ -3277,7 +3325,9 @@ int bcdRangeSetup( void ) {
                     continue;
                 }
                 // Routed picked: commit every wired+claimable pin, done -
-                // no width step (the wires already chose it).
+                // no width step (the wires already chose it). The range
+                // follows the wiring again from here.
+                s_bcdRangeByHand = false;
                 globalState.setBcdPins( routedMask );
                 bcdApply( );
                 rotaryDivider = lastDivider;
@@ -3315,7 +3365,10 @@ int bcdRangeSetup( void ) {
                 continue;
             }
             // Width picked - commit the contiguous mask (the accessor
-            // wraps the stored value into it), drive the value.
+            // wraps the stored value into it), drive the value. This range
+            // is the user's: opening the counter leaves it alone until a
+            // reboot, a slot load, or Routed.
+            s_bcdRangeByHand = true;
             globalState.setBcdPins(
                 (int)( ( ( ( 1u << width ) - 1 ) << start ) & 0x3FFu ) );
             bcdApply( );

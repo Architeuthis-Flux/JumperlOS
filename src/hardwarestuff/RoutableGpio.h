@@ -203,10 +203,15 @@ bool bcdSelfCheck(Stream* out = &Serial);
 // No range configured? It DEFINES one instead of asking (Kevin: "just click
 // BCD and then scrolling the wheel updates them live"). The default is
 // every ROUTED claimable pin (Kevin: "make the BCD counter default to all
-// the gpio pins that are currently routed") - preferredStart only matters
-// when nothing is routed, which falls back to the old shape: a contiguous
-// claimable run from preferredStart (or the lowest claimable pin), capped
-// at 4 bits (one hex digit). Returns the counted value on confirm, -1 on
+// the gpio pins that are currently routed"), and that default is worked out
+// again on EVERY open: a range nobody picked by hand follows the wiring, so
+// routing a 4th pin and opening the counter counts on 4. Only a range
+// picked in bcdRangeSetup()'s Start + Width is kept as picked, and only
+// until a reboot or a slot load (the "by hand" mark is RAM only). Widening
+// keeps what the pins hold. preferredStart only matters when nothing is
+// routed and nothing is stored, which falls back to the old shape: a
+// contiguous claimable run from preferredStart (or the lowest claimable
+// pin), capped at 4 bits (one hex digit). Returns the counted value on confirm, -1 on
 // hold/probe cancel, -2 on a serial byte (tear down the whole UI), and -3
 // when it REFUSES to open (no claimable pin at all, or OG) - refusal is
 // not the escape gesture, callers stay in place on -3.
@@ -221,6 +226,8 @@ int bcdAdjust(int preferredStart = -1);
 // (nothing claimable / OG) = -3 with nothing changed. This is the EXPLICIT
 // "Range" item only - no path forces a user through it. The "Routed" first
 // stop is always present; with nothing routed it reads "none" and refuses.
+// Start + Width marks the range as picked by hand (bcdAdjust leaves it
+// alone); Routed hands it back to the wiring.
 int bcdRangeSetup(void);
 
 // GPIO options carousel (Phase 2, CodeDocs/GPIO_plan.md): the highlight
