@@ -812,8 +812,10 @@ void jl_gpio_claim_pin( int pin ) {
         if (debugGpioPinOwnership) {
             Serial.printf("\n*** [MicroPython] Pin %d (index %d) CLAIMED - readGPIO will skip ***\n", pin, index);
         }
-    } else {
-        Serial.printf("\n*** [MicroPython] WARNING: Pin %d not found in gpioDef ***\n", pin);
+    } else if (debugGpioPinOwnership) {
+        // Any other pin (the wheel button, an I2C pin) has no readGPIO() scan to
+        // be kept out of, so there is nothing to claim and nothing to say.
+        Serial.printf("\n*** [MicroPython] Pin %d is not a routable GPIO - nothing to claim ***\n", pin);
     }
 }
 

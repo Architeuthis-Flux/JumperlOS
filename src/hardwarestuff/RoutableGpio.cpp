@@ -487,11 +487,7 @@ int getGPIOIndexFromPin(int pin) {
             return i;
         }
     }
-    Serial.print("getGPIOIndexFromPin: ");
-    Serial.println(pin);
-    Serial.println("Failed to find GPIO index");
-    Serial.flush();
-    return -1;
+    return -1; // not one of the ten routable GPIOs; says nothing, the callers decide
 }
 
 void setGPIO( void ) {
