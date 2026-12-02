@@ -19,7 +19,9 @@
  * Every registered single-char command carries a Ser3Access tag (see
  * SingleCharCommands.h). Only commands tagged SER3_ALLOWED run on this port;
  * everything else is rejected with a structured error. The intent is that the
- * backchannel can NEVER change system state or block:
+ * backchannel never makes, removes or reroutes a connection, never changes a
+ * setting and never blocks; three verbs switch a stream of lines to this port
+ * on and off (:oled:stream, :padgate, :watch):
  *
  *   SER3_ALLOWED        fast, non-blocking, read-only status query  -> RUN
  *   SER3_INTERACTIVE    enters a mode / waits for more input         -> BLOCK
@@ -32,6 +34,20 @@
  * command that mutates state (undo `^`, redo `&`, the PSRAM-debug toggle `%`,
  * the persistent board-LED stream toggle `R`, ...) MUST be tagged explicitly
  * SER3_MODIFIES_STATE in initializeCommands(). When in doubt, tag it.
+ *
+ * In probe mode and the menus (V5 only) the main loop does not run, and
+ * Ser3ModalService answers the port from the modal loops' inner set. There it
+ * answers N, :nets, :ver, :gen, :paths, :crossbar, :xbar, :watch... and :stop,
+ * and refuses everything else, :every, :bench and :repeat among it, with
+ * {"error":"busy","reason":"modal","inq":...,"ok":[...]}. A ':' line is waited
+ * for 25 ms there, not 2 s, and a bare ':' shows no help. The short list holds
+ * in the menu's columns view on the terminal (what K opens) and in a menu on
+ * the board alone. Only a menu printed on the terminal without that view, with
+ * line buffering on, runs the main loop's entry itself, from its list loops
+ * only: there a verb off the short list is answered while the menu's list is
+ * showing, and may be refused as busy on its option, node and yes/no screens
+ * (or after a pass of the list over 50 ms). In an app or a running
+ * script the port is silent, as before. On the OG nothing changed.
  *
  * ===========================================================================
  *  WIRE PROTOCOL  (hybrid: instant single-char + ':' verbs)
@@ -72,7 +88,7 @@
  * one source of truth feeding :cmds, :help, dispatch, and the :every min_us.
  *
  * ---------------------------------------------------------------------------
- *  VERBS  (all read-only; see usbSer3_dispatchVerb / :cmds "verbs" array)
+ *  VERBS  (none changes a connection or a setting; see usbSer3_dispatchVerb / :cmds "verbs" array)
  * ---------------------------------------------------------------------------
  *   :cmds                 allowed commands + verb list (pretty JSON)
  *   :cmds_all             every registered command with its access tag
@@ -83,6 +99,13 @@
  *   :oled:stream:off      stop pushing
  *   :leds                 breadboard LED snapshot   leds{<n>:<rgb hex>...}
  *   :crossbar | :xbar     crossbar matrix snapshot  xbar{12x8:<hex>...}
+ *                         (waits out a sense tap: core2busy, 4 tries)
+ *   :gen                  routing generation + core 2 idle  gen{<n>,<0|1>}
+ *   :paths                bridge array, path table, chip status (b's blocks)
+ *                         (Chip Status waits out a sense tap)
+ *   :watch[:<topic>[:on|off]]   lines when a topic changes; topic: routing   changed{routing,<n>}
+ *                         (written at the end of a pass of the port's service, after the inquiries,
+ *                         when the generation moved and core 2 is idle; ended by :off, a reboot, DTR's fall)
  *   :fs                   filesystem walk (f|path|size / d|path lines)
  *   :json[:section]       JSON state (section = power|nets|gpio|overlays)
  *   :yaml :nets :adc :all|:status :slot :config :history :ver

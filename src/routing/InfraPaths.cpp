@@ -482,6 +482,30 @@ static_assert(sizeof(s_forced) >= sizeof(s_functions) / sizeof(s_functions[0]),
 
 static volatile bool s_nudgePending = false;
 
+// --- probe feed fallback ---------------------------------------------------
+// Candidates are judged by claims, never by whether the pair routed. When a
+// rebuild leaves the feed's pair with no crosspoint, the next evaluation
+// leaves that candidate out and the walk takes the next viable one. It stays
+// out until a user bridge is removed (only that frees copper) or a reboot, so
+// the feed cannot flip back and forth: one extra rebuild a removal at most.
+// ponytail: a removal is "fewer user bridges than at the last evaluation"; a
+// swap that keeps the count waits for the next real removal. Compare the
+// bridges themselves if that ever matters.
+static void pairPathStats(int a, int b, int* paths, int* dups, int* xp);
+static bool s_feedNoteArmed = false;  // set by infraEvaluate: only a rebuild it began is noted
+static bool s_feedUnrouted = false;   // that rebuild left the active feed pair with no crosspoint
+static int8_t s_feedBarred = -1;      // candidate the walk leaves out while another is viable
+static int s_feedUsers = 0;           // user bridges at the last evaluation
+
+static int userBridgeCount(void) {
+    ConnectionState& c = globalState.connections;
+    int n = 0;
+    for (int i = 0; i < c.numBridges; i++) {
+        if (!infraIsBridge(c.bridges[i][0], c.bridges[i][1])) n++;
+    }
+    return n;
+}
+
 static void teardownFunction(InfraFunction& fn) {
     if (fn.activeCandidate < 0) return;
     fn.candidates[fn.activeCandidate].onDeactivate();
@@ -505,6 +529,7 @@ static bool samePairs(const InfraFunction& fn, const InfraPair* pairs, int n) {
 
 void infraEvaluate(void) {
     s_nudgePending = false;
+    s_feedNoteArmed = true;
 
     for (int f = 0; f < s_numFunctions; f++) {
         InfraFunction& fn = s_functions[f];
@@ -532,6 +557,21 @@ void infraEvaluate(void) {
             continue;
         }
 
+#if !defined(OG_JUMPERLESS)
+        if (f == 0) {
+            int users = userBridgeCount();
+            if (users < s_feedUsers) {   // a bridge was removed: copper may have freed
+                s_feedBarred = -1;
+                s_feedUnrouted = false;
+            }
+            s_feedUsers = users;
+            if (s_feedUnrouted && s_feedBarred < 0 && s_forced[0] < 0 && fn.activeCandidate >= 0) {
+                s_feedBarred = (int8_t)fn.activeCandidate;
+            }
+            s_feedUnrouted = false;
+        }
+#endif
+
         // First viable candidate in preference order wins. This IS auto
         // switch-back: a more-preferred candidate becoming viable takes over
         // on the next rebuild, unconditionally. (Rebuilds are user-action
@@ -540,25 +580,32 @@ void infraEvaluate(void) {
         int chosen = -1;
         InfraPair pairs[2];
         int pairCount = 0;
-        for (int walk = 0; walk < fn.numCandidates; walk++) {
-            // The function's order hook (probe_power: dacs.probe_power_source)
-            // decides which candidate this walk position tries. Candidate
-            // indices never move, so a forced index means the same thing
-            // under either order.
-            int cIdx = fn.order ? fn.order(walk) : walk;
-            if (cIdx < 0 || cIdx >= fn.numCandidates) continue;
-            // (debug.probe_power_gpio is parsed but IGNORED: it was briefly
-            // honored as a GPIO-first transition override, but every board
-            // that ran the old GPIO-power firmware has true persisted in
-            // config.txt - which silently kept the 4-crosspoint GPIO feed
-            // and its droop model in play. dacs.probe_power_source is the
-            // deliberate, validated replacement.)
-            if (s_forced[f] >= 0 && cIdx != s_forced[f]) continue;
-            pairCount = fn.candidates[cIdx].resolvePairs(pairs);
-            if (pairCount <= 0) continue;
-            if (!fn.candidates[cIdx].viable()) continue;
-            chosen = cIdx;
-            break;
+        // Two passes: the first leaves out the feed's barred candidate (one
+        // whose pair did not route), the second takes it back when nothing
+        // else was viable. A forced candidate is never left out.
+        for (int pass = 0; pass < 2 && chosen < 0; pass++) {
+            if (pass == 1 && (f != 0 || s_feedBarred < 0)) break;
+            for (int walk = 0; walk < fn.numCandidates; walk++) {
+                // The function's order hook (probe_power: dacs.probe_power_source)
+                // decides which candidate this walk position tries. Candidate
+                // indices never move, so a forced index means the same thing
+                // under either order.
+                int cIdx = fn.order ? fn.order(walk) : walk;
+                if (cIdx < 0 || cIdx >= fn.numCandidates) continue;
+                // (debug.probe_power_gpio is parsed but IGNORED: it was briefly
+                // honored as a GPIO-first transition override, but every board
+                // that ran the old GPIO-power firmware has true persisted in
+                // config.txt - which silently kept the 4-crosspoint GPIO feed
+                // and its droop model in play. dacs.probe_power_source is the
+                // deliberate, validated replacement.)
+                if (s_forced[f] >= 0 && cIdx != s_forced[f]) continue;
+                if (pass == 0 && f == 0 && s_forced[f] < 0 && cIdx == s_feedBarred) continue;
+                pairCount = fn.candidates[cIdx].resolvePairs(pairs);
+                if (pairCount <= 0) continue;
+                if (!fn.candidates[cIdx].viable()) continue;
+                chosen = cIdx;
+                break;
+            }
         }
 
         if (chosen < 0) {
@@ -594,6 +641,10 @@ void infraEvaluate(void) {
         // pair's crosspoints close - same glitch class as the old DAC swap.
         // Holding the old source instead would parallel two sources at
         // different voltages through the crossbar, which is worse.
+        if (f == 0 && s_feedBarred >= 0 && fn.activeCandidate == s_feedBarred && chosen != s_feedBarred) {
+            Serial.printf("[infra] probe_power: %s did not route, using %s\n\r",
+                          fn.candidates[s_feedBarred].name, fn.candidates[chosen].name);
+        }
         teardownFunction(fn);
         for (int p = 0; p < pairCount; p++) {
             rawAddPair(f, pairs[p].a, pairs[p].b);
@@ -679,6 +730,29 @@ float infraProbeDroopOhms(void) {
            (float)xp * jumperlessConfig.measurement.crosspoint_resistance;
 }
 
+void infraNoteRouting(void) {
+#if !defined(OG_JUMPERLESS)
+    if (!s_feedNoteArmed) return;        // a preview, refreshBlind, FakeGPIO: not a rebuild infraEvaluate began
+    s_feedNoteArmed = false;
+    InfraFunction& fn = s_functions[0];
+    s_feedUnrouted = false;
+    if (fn.activeCandidate < 0 || fn.activePairCount <= 0) return;
+    int paths, dups, xp;
+    pairPathStats(fn.activePairs[0].a, fn.activePairs[0].b, &paths, &dups, &xp);
+    if (paths == 0 || xp > 0) return;
+    s_feedUnrouted = true;
+    if (s_feedBarred >= 0 || s_forced[0] >= 0) return;   // fell back once already, or pinned: no rebuild
+    for (int c = 0; c < fn.numCandidates; c++) {
+        if (c == fn.activeCandidate) continue;
+        InfraPair probe[2];
+        if (fn.candidates[c].resolvePairs(probe) > 0 && fn.candidates[c].viable()) {
+            s_nudgePending = true;       // infraServiceTick() runs the one extra rebuild
+            return;
+        }
+    }
+#endif
+}
+
 // ===========================================================================
 // Nudges
 // ===========================================================================
@@ -724,7 +798,8 @@ void infraServiceTick(void) {
         InfraFunction& fn = s_functions[0];
         if (fn.enabled() && s_forced[0] < 0 && fn.activeCandidate >= 0) {
             int first = fn.order ? fn.order(0) : 0;
-            if (first != fn.activeCandidate && first >= 0 && first < fn.numCandidates) {
+            if (first != fn.activeCandidate && first != s_feedBarred && first >= 0 &&
+                first < fn.numCandidates) {
                 InfraPair probe[2];
                 if (fn.candidates[first].resolvePairs(probe) > 0 &&
                     fn.candidates[first].viable()) {

@@ -562,6 +562,11 @@ void validateTransactionConsistency(void) {
 // setChipYStatusSafe().
 static bool routingDuplicatePathNow = false;
 
+// The reserve keeps copper for the net scan's taps. With the scan off there are none to keep it for.
+static bool tapReserveOn(void) {
+  return routingDuplicatePathNow && jumperlessConfig.measurement.net_currents != 0;
+}
+
 static int virginChipKYRowCount(void) {
   int count = 0;
   for (int y = 0; y < 8; y++) {
@@ -581,7 +586,7 @@ static int virginChipKYRowCount(void) {
 static const int kTapKRowReserve = 1;
 
 static bool reservedKRowForSenseTaps(int chip, int y) {
-  return routingDuplicatePathNow && chip == CHIP_K &&
+  return tapReserveOn() && chip == CHIP_K &&
          globalState.connections.chipStates[CHIP_K].yStatus[y] == -1 &&
          virginChipKYRowCount() <= kTapKRowReserve;
 }
@@ -877,7 +882,7 @@ static int virginHubLanesIntoK(void) {
 //  * the last virgin hub lane into K (IK, JK, KL) - the way in for every tap
 //    that had to leave its chip through I, J or L.
 static bool reservedTapEscapeX(int chip, int x) {
-  if (!routingDuplicatePathNow || chip < 0 || chip >= 12 || x < 0 || x >= 16) {
+  if (!tapReserveOn() || chip < 0 || chip >= 12 || x < 0 || x >= 16) {
     return false;
   }
   int to = globalState.connections.chipStates[chip].xMap[x];
@@ -914,7 +919,7 @@ static bool reservedTapEscapeX(int chip, int x) {
 // one of the last tap escapes (K's row: every kind; I/J/L's row: taps of
 // nodes on that chip).
 static bool reservedTapEscapeY(int chip, int y) {
-  if (!routingDuplicatePathNow || y < 0 || y >= 8) {
+  if (!tapReserveOn() || y < 0 || y >= 8) {
     return false;
   }
   if (chip >= 0 && chip < 8) {
@@ -2627,6 +2632,7 @@ void bridgesToPaths(
   // couldntFindPath();
   checkForOverlappingPaths();
   validateAllPaths();
+  infraNoteRouting();
   #if PROFILE_BRIDGES_TO_PATHS
   Serial.print("  validation: "); Serial.print(micros() - btp_step); Serial.println(" us");
   btp_step = micros();
@@ -6820,7 +6826,7 @@ void printPathsCompact(int showCullDupes, Stream* target) {
   target->flush();
 }
 
-void printChipStatus(Stream* target) {
+void printChipStatus(Stream* target, const ChipLedger* from) {
   target->println(
       "\n\rchip\t0    1    2    3    4    5    6    7    8    9    10   "
       "11   "
@@ -6830,11 +6836,11 @@ void printChipStatus(Stream* target) {
     target->print(chipNumToChar(i));
     target->print("\t");
     for (int j = 0; j < 16; j++) {
-      if (globalState.connections.chipStates[i].xStatus[j] == -1) {
+      if ((from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j]) == -1) {
         spaces += target->print(".");
       } else {
-        changeTerminalColor(globalState.connections.nets[globalState.connections.chipStates[i].xStatus[j]].termColor, false, target);
-        spaces += printNetOrNumber(globalState.connections.chipStates[i].xStatus[j], target);
+        changeTerminalColor(globalState.connections.nets[(from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j])].termColor, false, target);
+        spaces += printNetOrNumber((from ? from->x[i][j] : globalState.connections.chipStates[i].xStatus[j]), target);
         changeTerminalColor(-1, false, target);
       }
       for (int k = 0; k < 4 - spaces; k++) {
@@ -6845,11 +6851,11 @@ void printChipStatus(Stream* target) {
     }
     target->print("\t");
     for (int j = 0; j < 8; j++) {
-      if (globalState.connections.chipStates[i].yStatus[j] == -1) {
+      if ((from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j]) == -1) {
         spaces += target->print(".");
       } else {
-        changeTerminalColor(globalState.connections.nets[globalState.connections.chipStates[i].yStatus[j]].termColor, false, target);
-        spaces += printNetOrNumber(globalState.connections.chipStates[i].yStatus[j], target);
+        changeTerminalColor(globalState.connections.nets[(from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j])].termColor, false, target);
+        spaces += printNetOrNumber((from ? from->y[i][j] : globalState.connections.chipStates[i].yStatus[j]), target);
         changeTerminalColor(-1, false, target);
       }
 

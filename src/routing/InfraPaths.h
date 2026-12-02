@@ -54,6 +54,12 @@ struct InfraPair {
 // core1busy window, before loadBridgesFromState(). Never from slot preview.
 void infraEvaluate(void);
 
+// Called by bridgesToPaths() when routing ends: notes whether the probe
+// feed's pair was left with no crosspoint. Only a rebuild that
+// infraEvaluate() began is noted; the next evaluation then leaves that
+// candidate out while another is viable.
+void infraNoteRouting(void);
+
 // True if (n1,n2) is an active infra pair (order-agnostic). O(active pairs).
 bool infraIsBridge(int n1, int n2);
 

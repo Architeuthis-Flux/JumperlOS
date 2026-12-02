@@ -200,6 +200,174 @@ print("555 output voltage:", v)
 
 ---
 
+## The machine port (port 7)
+
+The board's fourth USB serial port is a machine backchannel (USBSer3, the
+fourth CDC interface). On macOS its name ends `JLV5port7`
+(`/dev/cu.usbmodemJLV5port7`; `test/hil/port7.py` finds it with the glob
+`/dev/cu.usbmodem*JLV5port7`). On Linux and Windows it is the last of the
+board's four ports. Open it at 115200. It makes, removes and reroutes no
+connection and changes no stored setting. It is not a Python prompt, though
+one verb, `:fs`, starts MicroPython if it is not running and runs a directory
+walk in it. Three verbs switch a stream of lines to it on and off:
+`:oled:stream`, `:watch`, and `:padgate` (`:padgate:on` and `:padgate:off` set the run-time copy of
+`debug.probing`; some of its lines print on the main terminal, not on this
+port; the stored setting is not changed and takes over again when the config
+is next saved or applied, or at a reboot).
+
+- **A single character is answered at once**, with no echo: `N` gives the net
+  list as JSON. A command that is not a read gives a `{"error":"blocked",...}`
+  line.
+- **A `:` line is echoed, then answered.** The board echoes the `:`, each
+  character and `\r\n` when the line ends, then writes the reply. Send whole
+  lines ending in `\n`. A bare `:` prints the help.
+- **`:help` and `:cmds` list every verb** from the firmware's own table
+  (`usbSer3_verbs[]` in `src/tubes/Ser3Backchannel.cpp`), so they are the
+  list to trust over this page.
+- **Which firmware.** `:gen`, `:paths`, `:watch`, the wait for sense taps in
+  `:crossbar` and the other changes below are on the branch
+  `port7-routing-reads`, in no release yet; they need firmware newer than
+  5.7.11.5. A build of that branch still says 5.7.11.5 to `:ver`, so test the
+  verb itself: older firmware answers
+  `{"error":"unknown_verb","verb":"watch:routing:on"}` (and the same with
+  `gen` or `paths`).
+- **Not run on a board.** The port's rules (what `:watch` asks, when a line is
+  due, what probe mode and the menus answer) are checked by a host program,
+  `test/test_ser3_rules`. The bench checks in `test/hil/test_port7_reads.py`
+  are written and compiled and have not been run.
+
+### Routing reads
+
+Each `:` reply below follows the echo of its line. `<n>` is the routing
+generation: it moves each time the board rebuilds its routing and starts
+again at 1 on boot, so compare it for "not equal", never "greater".
+
+| Send | Reply |
+|---|---|
+| `N` | the net list, a JSON object with a `nets` list |
+| `:ver` | `Jumperless firmware version: <version>` |
+| `:gen` | `gen{<n>,<i>}`: `<i>` is `1` when the board is idle (core 2 has sent the routing to the chips) and `0` while it is still sending |
+| `:paths` | three text blocks, `Bridge Array`, `Paths` and `Chip Status`, the same as `b` prints, with lines ending `\n\r`. Chip Status is printed from a copy taken between sense taps |
+| `:crossbar` (or `:xbar`) | `xbar{12x8:<384 hex digits>}`: for each of the 12 chips, eight 4-digit words, one per Y line; bit x of a word is set when that Y line is connected to X line x. Taken between sense taps |
+
+`:gen`, `xbar{}` and the JSON lines end `\r\n`. A sense tap (with the net
+scan on) claims lanes as net 59 for about 1 ms; `:paths` and `:crossbar` wait
+for the second core and copy again up to four times, so a reading is not
+taken in the middle of one. A net 59 that still shows after that is a claim
+that outlived its tap.
+
+`b` and `n` are answered on this port too, from the main loop, and on
+firmware with these changes they print nothing on the main terminal and mark
+nothing. `:paths` is the read to use: it has no settings lines, and its Chip
+Status is from a copy taken between sense taps, which `b`'s is not.
+
+### The watch
+
+`:watch:routing:on` makes the board write a line by itself when its routing
+has changed, so a reader does not have to ask `:gen` again and again. One
+topic exists, `routing`.
+
+| Send | Reply |
+|---|---|
+| `:watch` | `{"watches":{"routing":"off"}}` (or `"on"`) |
+| `:watch:routing` | `{"watch":"routing","state":"off","gen":<n>}`: the state; nothing changes |
+| `:watch:routing:on` | `{"watch":"routing","state":"on","gen":<n>}` |
+| `:watch:routing:off` | `{"watch":"routing","state":"off","gen":<n>}` |
+| `:watch:<other>`, with or without a state | `{"error":"unknown_topic","topic":"<other>","topics":["routing"]}`, with `<other>` sent back in lower case |
+| `:watch:routing:<other word>` | the `watch_usage` line below |
+| nothing (the watch is on) | `changed{routing,<n>}` |
+
+The `watch_usage` line, byte for byte:
+
+```text
+{"error":"watch_usage","fmt":":watch:<topic>:on|off","topics":["routing"]}
+```
+
+- **When `changed{routing,<n>}` is sent.** At the end of a pass of the port's
+  service, after every inquiry that was waiting has been answered, when all
+  of these hold: the watch is on, the generation is not the one last told,
+  the board is idle (what `:gen`'s second number says), and the port's buffer
+  has room for the whole line. Then the line is written and `<n>` is marked as
+  told. `:watch:routing:on` marks the current generation as told, also when
+  the watch was on already.
+- So the line is never inside a reply and never between an echo and its
+  reply; several rebuilds before the board goes idle give one line with the
+  latest number; a line the buffer cannot take is tried again at the next
+  pass. During an `:every` capture the port's service is held, so the line
+  comes after `cap_end`.
+- **What ends a watch.** `:watch:routing:off`; a reboot (it is off at boot);
+  and a fall of port 7's DTR line, which is the host closing the port when it
+  had raised DTR. DTR is read from the USB line state, not through the
+  `ignore_dtr` setting. A host that never raises DTR keeps its watch until `:off`,
+  but hears its lines only with `usb_cdc.ignore_dtr` on: by default the
+  board drops what it writes to a port whose DTR is down. `:stop` cancels a capture and leaves the watch on. Whether Chrome
+  raises DTR on open and drops it on close is not established.
+
+### A worked exchange
+
+`>` is what the host sends, `<` what the board writes. The numbers are made
+up.
+
+```text
+> :watch:routing:on
+< :watch:routing:on
+< {"watch":"routing","state":"on","gen":41}
+    (a connection is made on the board: from the terminal, the probe, a slot or a script)
+< changed{routing,42}
+> :paths
+< :paths
+< Bridge Array
+< ...
+< Chip Status
+< ...
+> :crossbar
+< :crossbar
+< xbar{12x8:...}
+> :gen
+< :gen
+< gen{42,1}
+```
+
+The reading holds when that last `:gen` says idle at the number of the
+`changed{}` line. If it says another number, the routing moved again while it
+was read: read again (another `changed{}` line comes once the board is idle).
+A reader that wants to notice a lost line or a board gone silent can still ask
+`:gen` now and then; the lab's page asks it every 3 s while the board is
+still.
+
+### Probe mode, the menus and `busy`
+
+On a V5 with these changes, the port is answered in probe mode and the menus,
+where the main loop does not run. There it answers `N`, `:nets`, `:ver`,
+`:gen`, `:paths`, `:crossbar`, `:xbar`, `:watch...` and `:stop`, and
+`changed{}` lines still come. There `:paths` and `:crossbar` do not wait for
+the second core, because the scan does not tap in probe mode or a menu (a
+guide's one-shot tap during a menu can, and is not guarded against). Everything else (`b`, `n`, `.`, `:repeat`,
+`:every`, `:bench`, `:help` and `:cmds` among it) is refused with one line:
+
+```text
+{"error":"busy","reason":"modal","inq":"<what was sent>","ok":["N",":nets",":ver",":gen",":paths",":crossbar",":xbar",":watch",":stop"]}
+```
+
+`inq` is the character sent, or `:` and the line as sent. There a `:` line is
+waited for 25 ms from its last byte (2 s elsewhere), and a bare `:` shows no
+help. Send whole lines: a host that trickles bytes can hold the probe longer.
+A `:paths` reply is about 4 kB written between two probe ticks, and a host
+that keeps the port open and stops reading stalls the probe, as it stalls the
+main loop.
+
+Which menus: only a menu printed on the main terminal without the columns view
+and with line buffering on runs the main loop's own service of this port, and
+there a verb off the short list is answered while the menu's list is
+showing, and may be refused as busy on its option, node and yes/no screens. Every other menu (the columns view that
+`K` opens on port 1, a menu shown on the board alone, a terminal menu with
+line buffering off) gets the short list, as probe mode does. In an app or a
+running script the port says nothing until it ends. Released firmware
+(5.7.11.5 and before) says nothing in probe mode and the menus either. None of
+this has been seen on a board.
+
+---
+
 ## Debugging Strategies
 
 - Use `get_state()` to capture a JSON snapshot and compare against an expected

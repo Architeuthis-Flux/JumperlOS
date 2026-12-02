@@ -890,6 +890,14 @@ bool configSetValue(const ConfigOptionDesc* opt, const char* value, bool liveApp
                 if (v != prevInt) infraNudge();
                 break;
             }
+            case HOOK_NET_CURRENTS:
+                // The tap reserve follows this setting, so the routing is
+                // rebuilt when it changes. The OG has no reserve and does
+                // nothing here.
+#if !defined(OG_JUMPERLESS)
+                if (cfgGetInt(opt) != prevInt) infraNudge();
+#endif
+                break;
             case HOOK_USB_CDC_DTR:
                 usb_cdc_set_ignore_dtr(jumperlessConfig.usb_cdc.ignore_dtr);
                 AsyncPassthrough::setDTRLockout(3000);

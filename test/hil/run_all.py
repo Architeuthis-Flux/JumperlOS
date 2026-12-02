@@ -24,6 +24,7 @@ TESTS = [
     "test_micropython_fs.py",  # cheapest liveness check first
     "test_routing.py",
     "test_routing_dense.py",   # dense/edge routings vs the schematic's copper
+    "test_port7_reads.py",     # port 7 :gen, :paths, :crossbar (read-only routing reads)
     "test_net_currents.py",
     "test_config.py",
     "test_stress.py",

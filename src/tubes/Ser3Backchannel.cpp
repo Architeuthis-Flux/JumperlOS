@@ -46,6 +46,9 @@
 #include "Undo.h"
 #include "AdcRing.h"
 #include "Probing.h"
+#include "RouteSafety.h"
+#include "CoreMailbox.h"
+#include "Ser3Rules.h"
 
 // ============================================================================
 // USBSer3 Backchannel - Machine-Parseable Commands
@@ -88,6 +91,8 @@ static Ser3Verb usbSer3_verbs[] = {
     { "oled:stream:off", "Stop streaming the framebuffer",         "",               "{oled_stream:off}",             ":oled:stream:off", 0 },
     { "leds",      "Breadboard LED snapshot",                      "",               "leds{<n>:<rgb hex>...}",        ":leds",            2000 },
     { "crossbar",  "Crossbar matrix snapshot",                     "",               "xbar{12x8:<hex>...}",           ":crossbar",        400 },
+    { "gen",       "Routing generation, and whether core 2 is idle", "",            "gen{<n>,<0|1>}",                ":gen",             50 },
+    { "paths",     "Bridge array, path table, chip status (b's three blocks, no side effects)", "", "text",            ":paths",           6000 },
     { "xbar",      "Alias of crossbar",                            "",               "xbar{12x8:<hex>...}",           ":xbar",            400 },
     { "fs",        "Filesystem walk",                              "",               "f|path|size / d|path",          ":fs",              0 },
     { "json",      "JSON state (optionally one section)",          "[:section]",     "json",                          ":json:nets",       6000 },
@@ -96,6 +101,7 @@ static Ser3Verb usbSer3_verbs[] = {
     { "adc",       "ADC voltages + INA current",                   "",               "json",                          ":adc",             4000 },
     { "padraw",    "Pad-sense ADC5 raw ring history (448 x 12-bit hex)", "",         "padraw{end:<sweep>,n:448,pos:<sw>,v:<hex3...>}", ":padraw", 2000 },
     { "padgate",   "Stream probe decode-gate diagnostics here",    "on|off",         "accepted/finger/phantom lines", ":padgate:on",     0 },
+    { "watch",     "Lines when a topic changes (topic: routing)",  "[<topic>[:on|off]]", "{watch:..} then changed{routing,<n>} lines", ":watch:routing:on", 0 },
     { "all",       "Full status (version+adc+current+gpio+nets+power)", "",          "json",                          ":all",             9000 },
     { "status",    "Alias of all",                                 "",               "json",                          ":status",          9000 },
     { "slot",      "Active slot query",                            "",               "slot info",                     ":slot",            30 },
@@ -398,9 +404,43 @@ static void usbSer3_sendLeds(Stream* out) {
     out->write((const uint8_t*)b, len);
 }
 
+static void usbSer3_sendGen(Stream* out) {
+    out->printf("gen{%lu,%d}\r\n", (unsigned long)routingGeneration, core1req::allIdle() ? 1 : 0);
+}
+
+static bool     usbSer3_inService = false;    // either entry is in a pass: the other returns at once
+static bool     usbSer3_modal = false;        // this pass came from probe mode or a menu
+static uint32_t usbSer3_lastNormalMs = 0;     // when the main loop's entry last ran
+
+static void usbSer3_sendPaths(Stream* out) {
+    bool was = disableTerminalColors;
+    disableTerminalColors = true;      // changeTerminalColor ignores its stream and writes to port 1
+    ChipLedger led;
+    for (int i = 0; i < 4; i++) {          // as :crossbar: a tap claims lanes as net 59 for about 1 ms, core2busy up
+        if (!usbSer3_modal) waitCore2();   // the scan does not tap in probe mode or a menu
+        for (int c = 0; c < 12; c++) {
+            memcpy(led.x[c], globalState.connections.chipStates[c].xStatus, sizeof(led.x[c]));
+            memcpy(led.y[c], globalState.connections.chipStates[c].yStatus, sizeof(led.y[c]));
+        }
+        if (usbSer3_modal || !core2busy) break;
+    }
+    out->print("\n\rBridge Array\n\r");
+    printBridgeArray(out);
+    out->print("\n\n\n\rPaths\n\r");
+    printPathsCompact(1, out);
+    out->print("\n\n\rChip Status\n\r");
+    printChipStatus(out, &led);
+    out->print("\n\n\r");
+    disableTerminalColors = was;
+}
+
 static void usbSer3_sendCrossbar(Stream* out) {
     chipXYBitfield snap[12];
-    memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
+    for (int i = 0; i < 4; i++) {      // a sense tap is in the shadow for about 1 ms and raises core2busy
+        if (!usbSer3_modal) waitCore2();   // the scan does not tap in probe mode or a menu
+        memcpy(snap, lastChipXY, sizeof(snap));   // single coherent snapshot
+        if (usbSer3_modal || !core2busy) break;
+    }
     char (&b)[kSer3XbarDump] = ser3DumpScratch<kSer3XbarDump>();
     int len = snprintf(b, sizeof(b), "xbar{12x8:");
     for (int chip = 0; chip < 12; chip++) {
@@ -741,6 +781,61 @@ static void usbSer3_setVerbMinUs(const String& verb, uint32_t us) {
 }
 
 // ----------------------------------------------------------------------------
+// :watch - a changed{routing,<n>} line when the routing has moved and the board is idle
+// ----------------------------------------------------------------------------
+static bool     usbSer3_watchOn[SER3_WATCH_NTOPICS] = { false };   // off at boot
+static uint32_t usbSer3_watchTold = 0;       // the routing generation last acknowledged or sent
+static bool     usbSer3_dtrWas = false;
+
+static void usbSer3_watch(Stream* out, const String& rest) {
+    String r = rest; r.trim(); r.toLowerCase();
+    int topic = -1;
+    switch (ser3WatchParse(r.c_str(), &topic)) {
+        case SER3_WATCH_LIST:
+            out->printf("{\"watches\":{\"routing\":\"%s\"}}\r\n", usbSer3_watchOn[0] ? "on" : "off");
+            return;
+        case SER3_WATCH_UNKNOWN_TOPIC: {
+            int c = r.indexOf(':');
+            out->print("{\"error\":\"unknown_topic\",\"topic\":");
+            usbSer3_jsonStr(out, (c < 0 ? r : r.substring(0, c)).c_str());
+            out->print(",\"topics\":[\"routing\"]}\r\n");
+            return;
+        }
+        case SER3_WATCH_USAGE:
+            out->print("{\"error\":\"watch_usage\",\"fmt\":\":watch:<topic>:on|off\",\"topics\":[\"routing\"]}\r\n");
+            return;
+        case SER3_WATCH_ON:
+            usbSer3_watchOn[topic] = true;
+            usbSer3_watchTold = routingGeneration;   // told from here on, also when it was on already
+            break;
+        case SER3_WATCH_OFF:
+            usbSer3_watchOn[topic] = false;
+            break;
+        case SER3_WATCH_STATE:
+            break;
+    }
+    out->printf("{\"watch\":\"%s\",\"state\":\"%s\",\"gen\":%lu}\r\n", SER3_WATCH_TOPICS[topic],
+                usbSer3_watchOn[topic] ? "on" : "off", (unsigned long)routingGeneration);
+}
+
+// The end of every pass of the port's service: after the inquiries, so never inside a reply
+// and never between an echo and its reply.
+static void usbSer3_watchTick(void) {
+    // Assumes USBSer3 is CDC interface 3, which holds when all four serial ports are begun. With
+    // serial_1.function = 0 USBSer1 is not begun (ArduinoStuff.cpp), USBSer3 takes interface 2,
+    // and this would read another port's DTR.
+    bool dtr = (tud_cdc_n_get_line_state(3) & 0x01) != 0;   // the line itself; USBSer3.dtr() is faked under ignore_dtr
+    if (usbSer3_dtrWas && !dtr) usbSer3_watchOn[0] = false; // the host closed the port
+    usbSer3_dtrWas = dtr;
+    if (!usbSer3_watchOn[0]) return;                        // off: two reads a pass and no more
+    uint32_t gen = routingGeneration;
+    if (!ser3WatchDue(usbSer3_watchOn[0], gen, usbSer3_watchTold, core1req::allIdle(), USBSer3.availableForWrite())) return;
+    USBSer3.printf("changed{routing,%lu}\r\n", (unsigned long)gen);
+    USBSer3.flush();
+    usbSer3_watchTold = gen;
+}
+
+// ----------------------------------------------------------------------------
 // Leaf verb dispatch (single read-only query). No :every / :repeat / :bench
 // here (those are handled by the caller to avoid recursion). `out` lets bench
 // route output to a NullStream.
@@ -820,6 +915,10 @@ static void usbSer3_dispatchVerb(Stream* out, const String& verb) {
         usbSer3_sendLeds(out);
     } else if (head == "crossbar" || head == "xbar") {
         usbSer3_sendCrossbar(out);
+    } else if (head == "gen") {
+        usbSer3_sendGen(out);
+    } else if (head == "paths") {
+        usbSer3_sendPaths(out);
     } else if (head == "fs") {
         runFilesystemWalk(out);
     } else if (head == "json") {
@@ -841,6 +940,8 @@ static void usbSer3_dispatchVerb(Stream* out, const String& verb) {
         String rl = rest; rl.toLowerCase();
         debugProbing = rl.startsWith("on") ? 2 : 0;
         out->printf("{\"padgate\":\"%s\"}\r\n", debugProbing == 2 ? "on" : "off");
+    } else if (head == "watch") {
+        usbSer3_watch(out, rest);
     } else if (head == "all" || head == "status") {
         usbSer3_sendAllStatus(out);
     } else if (head == "slot") {
@@ -1165,9 +1266,31 @@ static void usbSer3_runInquiry(const String& inq) {
     USBSer3.flush();
 }
 
-void SingleCharCommands::serviceUSBSer3() {
-    static String lastInquiry;
+// The refusal in probe mode and the menus. Its ok list is ser3ModalAnswers' (Ser3Rules.h);
+// test/test_ser3_rules checks the two together.
+static void usbSer3_sendBusy(const char* inq) {
+    USBSer3.print("{\"error\":\"busy\",\"reason\":\"modal\",\"inq\":");
+    usbSer3_jsonStr(&USBSer3, inq);
+    USBSer3.print(",\"ok\":[\"N\",\":nets\",\":ver\",\":gen\",\":paths\",\":crossbar\",\":xbar\",\":watch\",\":stop\"]}\r\n");
+    USBSer3.flush();
+}
 
+// Two entries: the main loop's (Jerial.service, modal false) and Ser3ModalService's in probe
+// mode and the menus (modal true). One flag keeps either from running inside the other. A modal
+// pass stands down while the main loop's entry has run in the last 50 ms (a menu printed on the
+// terminal without the columns view, line buffering on, calls it), answers only what
+// ser3ModalAnswers allows, waits 25 ms for a ':' line and skips the tap wait. The loop below
+// has no return: every branch ends in continue, so the flags are always cleared.
+void SingleCharCommands::serviceUSBSer3(bool modal) {
+    static String lastInquiry;
+    if (usbSer3_inService) return;                             // never one pass inside another
+    if (modal) {
+        if (millis() - usbSer3_lastNormalMs < 50) return;      // the main loop's entry is alive here: the port is its
+    } else {
+        usbSer3_lastNormalMs = millis();
+    }
+    usbSer3_inService = true;
+    usbSer3_modal = modal;
     while (USBSer3.available() > 0) {
         char c = (char)USBSer3.read();
 
@@ -1201,15 +1324,20 @@ void SingleCharCommands::serviceUSBSer3() {
 
         if (c == '\r' || c == '\n') continue;   // stray line endings
         if (c < 32 || c >= 127) continue;
+        if (modal && c != ':') {
+            char one[2] = { c, 0 };
+            if (!ser3ModalAnswers(one)) { usbSer3_sendBusy(one); continue; }
+        }
 
         // ':' begins a newline-terminated verb command. This is the ONLY path
         // that blocks waiting for more bytes; single-char commands dispatch
         // instantly below. A bare ':' that times out with no verb shows help.
         if (c == ':') {
             USBSer3.write(':');   // echo the prefix so humans see the full verb
-            String line = usbSer3_readLine();
+            String line = usbSer3_readLine(modal ? 25 : 2000);
             line.trim();
             if (line.length() == 0) {
+                if (modal) continue;          // no help in probe mode or a menu
                 Jerial.setCurrentResponseTarget(&USBSer3);
                 usbSer3_sendHelp(&USBSer3);   // bare ':' -> comprehensive help
                 Jerial.clearCurrentResponseTarget();
@@ -1217,6 +1345,10 @@ void SingleCharCommands::serviceUSBSer3() {
                 continue;
             }
             String low = line; low.toLowerCase();
+            if (modal && !ser3ModalAnswers((String(":") + low).c_str())) {
+                usbSer3_sendBusy((String(":") + line).c_str());
+                continue;
+            }
 
             if (low == "repeat" || low == "r") {
                 if (lastInquiry.length()) usbSer3_runInquiry(lastInquiry);
@@ -1296,4 +1428,8 @@ void SingleCharCommands::serviceUSBSer3() {
         Jerial.clearCurrentResponseTarget();
         USBSer3.flush();
     }
+    usbSer3_watchTick();
+    if (!modal) usbSer3_lastNormalMs = millis();   // stamped at the end too: a long normal pass keeps the modal one out
+    usbSer3_modal = false;
+    usbSer3_inService = false;
 }
