@@ -215,6 +215,64 @@ def patch_pyexec_after_exception_print(micropython_embed_dir):
     return True
 
 
+def patch_pyexec_empty_line(micropython_embed_dir):
+    """
+    Fix: Enter on an empty line at the friendly prompt prints
+    "SyntaxError: invalid syntax".
+
+    The event-driven friendly REPL (the one MpRemoteService feeds from the
+    MicroPython port, USBSer2) hands every finished line to the compiler,
+    the empty one too, and this parser rejects empty single-input. Stock
+    MicroPython only skips the empty line in the blocking REPL further down
+    the same file ("else if (vstr_len(&line) == 0) continue;").
+
+    Only the first line of a statement is skipped. In a continuation
+    ("... ") an empty line still ends the block, as before.
+    """
+    pyexec_path = os.path.join(micropython_embed_dir, "shared", "runtime", "pyexec.c")
+    if not os.path.exists(pyexec_path):
+        print(f"  WARNING: {pyexec_path} not found, skipping patch")
+        return False
+    with open(pyexec_path, "r") as f:
+        content = f.read()
+    if "Enter on an empty line is just a new prompt" in content:
+        print("  pyexec.c: empty-line patch already applied")
+        return True
+    old = (
+        "        if (ret < 0) {\n"
+        "            return 0;\n"
+        "        }\n"
+        "\n"
+        "        if (!mp_repl_continue_with_input(vstr_null_terminated_str(MP_STATE_VM(repl_line)))) {\n"
+        "            goto exec;\n"
+        "        }\n"
+    )
+    new = (
+        "        if (ret < 0) {\n"
+        "            return 0;\n"
+        "        }\n"
+        "\n"
+        "        // JUMPERLESS PATCH: Enter on an empty line is just a new prompt. Stock\n"
+        "        // code compiles the empty line (only the blocking REPL below skips it)\n"
+        "        // and the parser answers \"SyntaxError: invalid syntax\".\n"
+        "        if (vstr_len(MP_STATE_VM(repl_line)) == 0) {\n"
+        "            goto input_restart;\n"
+        "        }\n"
+        "\n"
+        "        if (!mp_repl_continue_with_input(vstr_null_terminated_str(MP_STATE_VM(repl_line)))) {\n"
+        "            goto exec;\n"
+        "        }\n"
+    )
+    if content.count(old) != 1:
+        print("  WARNING: Could not apply pyexec.c empty-line patch (context not found)")
+        print("           Upstream pyexec.c may have changed - manual review needed")
+        return False
+    with open(pyexec_path, "w") as f:
+        f.write(content.replace(old, new, 1))
+    print("  pyexec.c: empty-line patch applied")
+    return True
+
+
 def main():
     if len(sys.argv) < 2:
         # Default path relative to this script
@@ -240,6 +298,9 @@ def main():
         all_ok = False
 
     if not patch_pyexec_after_exception_print(micropython_embed_dir):
+        all_ok = False
+
+    if not patch_pyexec_empty_line(micropython_embed_dir):
         all_ok = False
 
     # Add future patches here as new functions

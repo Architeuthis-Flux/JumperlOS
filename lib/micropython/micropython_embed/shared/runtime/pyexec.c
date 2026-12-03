@@ -486,6 +486,13 @@ static int pyexec_friendly_repl_process_char(int c) {
             return 0;
         }
 
+        // JUMPERLESS PATCH: Enter on an empty line is just a new prompt. Stock
+        // code compiles the empty line (only the blocking REPL below skips it)
+        // and the parser answers "SyntaxError: invalid syntax".
+        if (vstr_len(MP_STATE_VM(repl_line)) == 0) {
+            goto input_restart;
+        }
+
         if (!mp_repl_continue_with_input(vstr_null_terminated_str(MP_STATE_VM(repl_line)))) {
             goto exec;
         }
