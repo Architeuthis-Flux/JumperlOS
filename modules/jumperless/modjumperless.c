@@ -1817,6 +1817,17 @@ static int get_node_value( mp_obj_t obj ) {
     mp_raise_TypeError( MP_ERROR_TEXT( "Expected node, int, or string" ) );
 }
 
+// An argument that is a number or the name of a node, as an int: an int or a
+// node constant as mp_obj_get_int() gives it, "GPIO_1" as that node's number,
+// "3" as 3. A string that names nothing is -1, for the caller's own range
+// check to turn down with its own message.
+static int int_or_node_name( mp_obj_t obj ) {
+    if ( mp_obj_is_str( obj ) ) {
+        return find_node_value( mp_obj_str_get_str( obj ) );
+    }
+    return mp_obj_get_int( obj );
+}
+
 // Helper function to map node values to DAC channels
 static int map_node_to_dac_channel( int node_value ) {
     switch ( node_value ) {
@@ -2001,7 +2012,15 @@ static MP_DEFINE_CONST_FUN_OBJ_0( jl_wavegen_is_running_obj, jl_wavegen_is_runni
 
 // ADC Functions
 static mp_obj_t jl_adc_get_func( mp_obj_t channel_obj ) {
-    int channel = mp_obj_get_int( channel_obj );
+    int channel = int_or_node_name( channel_obj );
+
+    // The ADC nodes, as constants or by name: ADC0..ADC4 are channels 0-4,
+    // ADC7 / PROBE is channel 7.
+    if ( channel >= 110 && channel <= 114 ) {
+        channel -= 110;
+    } else if ( channel == 115 ) {
+        channel = 7;
+    }
 
     // 0-3 = breadboard ADCs, 4 = the 0-5V channel, 5 = probe pad sense,
     // 7 = probe tip (buffer output). readAdcVoltage() handles all of 0-7;
@@ -2192,38 +2211,49 @@ static mp_obj_t jl_ina_get_power_func( mp_obj_t sensor_obj ) {
 static MP_DEFINE_CONST_FUN_OBJ_1( jl_ina_get_power_obj, jl_ina_get_power_func );
 
 // GPIO Functions
-// Helper: map an incoming pin object (int or node) to a physical GPIO that
+// A GPIO node as the pin the jl_gpio_* backends take, or -1 for any other node.
+// GPIO_1..GPIO_8 (131..138) are RP GPIO 20..27. The UART pins are the 9th and
+// 10th routable GPIOs. (Up to 5.7.11.8 they were mapped to 0 and 1: the
+// backends answer 0 for pin 0, and pin 1 is GPIO 1, so gpio_set(UART_RX, ...)
+// drove GPIO 1.)
+static int gpio_node_to_pin( int node ) {
+    if ( node >= 131 && node <= 138 ) {
+        return 20 + ( node - 131 );
+    }
+    if ( node == 116 ) {
+        return 9; // UART_TX
+    }
+    if ( node == 117 ) {
+        return 10; // UART_RX
+    }
+    return -1;
+}
+
+// Helper: map an incoming pin object (int, node or name) to a pin that the
 // jl_gpio_* backends understand. Supports:
 // - Breadboard/routable GPIO indices: 1-10 (as-is)
 // - RP GPIOs 20-27 (as-is)
-// - Node constants GPIO_1..GPIO_8 (131..138) → RP GPIO 20..27
-// - UART nodes UART_TX (116) → 0, UART_RX (117) → 1
+// - Node constants GPIO_1..GPIO_8, UART_TX, UART_RX
+// - The same nodes by name ("GPIO_1", "gp3", "UART_TX"), the way connect()
+//   takes them, and a pin number in a string ("3")
 static int map_pin_obj_to_physical_gpio( mp_obj_t pin_obj ) {
     int pin = -1;
 
     // Accept pre-wrapped node objects
     if ( mp_obj_get_type( pin_obj ) == &node_type ) {
-        int node = get_node_value( pin_obj );
-        if ( node >= 131 && node <= 138 ) {
-            // GPIO_1..GPIO_8 → GP20..GP27
-            pin = 20 + ( node - 131 );
-        } else if ( node == 116 ) {
-            // UART_TX → GP0
-            pin = 0;
-        } else if ( node == 117 ) {
-            // UART_RX → GP1
-            pin = 1;
-        } else {
-            // Not a supported GPIO-like node
-            pin = -1;
-        }
+        pin = gpio_node_to_pin( get_node_value( pin_obj ) );
+    } else if ( mp_obj_is_str( pin_obj ) ) {
+        int node = find_node_value( mp_obj_str_get_str( pin_obj ) );
+        pin = ( node > 100 ) ? gpio_node_to_pin( node ) : node; // a name, or a number in a string
     } else {
         // Try numeric conversion (accepts small-int and int objects)
         pin = mp_obj_get_int( pin_obj );
     }
 
-    // Validate the mapped pin for our backends
-    if ( !( ( pin >= 1 && pin <= 10 ) || ( pin >= 20 && pin <= 27 ) || pin == 0 || pin == 1 ) ) {
+    // Validate the mapped pin for our backends. 0 stays allowed, as it always
+    // was: the backends read it as LOW and ignore writes to it, and a script
+    // that counts its pins from 0 has been getting away with that.
+    if ( !( ( pin >= 1 && pin <= 10 ) || ( pin >= 20 && pin <= 27 ) || pin == 0 ) ) {
         return -1;
     }
     return pin;
@@ -2374,7 +2404,7 @@ static MP_DEFINE_CONST_FUN_OBJ_0( jl_gpio_release_all_pins_obj, jl_gpio_release_
 
 // PWM Functions
 static mp_obj_t jl_pwm_func( size_t n_args, const mp_obj_t* args ) {
-    int gpio_pin = mp_obj_get_int( args[ 0 ] );
+    int gpio_pin = int_or_node_name( args[ 0 ] ); // 1-8, GPIO_1-GPIO_8, or "GPIO_1"
     float frequency = 1.0;  // Default frequency
     float duty_cycle = 0.5; // Default duty cycle
 
@@ -2413,7 +2443,7 @@ static mp_obj_t jl_pwm_func( size_t n_args, const mp_obj_t* args ) {
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN( jl_pwm_obj, 1, 3, jl_pwm_func );
 
 static mp_obj_t jl_pwm_set_duty_cycle_func( mp_obj_t pin_obj, mp_obj_t duty_cycle_obj ) {
-    int gpio_pin = mp_obj_get_int( pin_obj );
+    int gpio_pin = int_or_node_name( pin_obj );
     float duty_cycle = mp_obj_get_float( duty_cycle_obj );
 
     // Convert GPIO node constants (131-138) to pin numbers (1-8)
@@ -2440,7 +2470,7 @@ static mp_obj_t jl_pwm_set_duty_cycle_func( mp_obj_t pin_obj, mp_obj_t duty_cycl
 static MP_DEFINE_CONST_FUN_OBJ_2( jl_pwm_set_duty_cycle_obj, jl_pwm_set_duty_cycle_func );
 
 static mp_obj_t jl_pwm_set_frequency_func( mp_obj_t pin_obj, mp_obj_t frequency_obj ) {
-    int gpio_pin = mp_obj_get_int( pin_obj );
+    int gpio_pin = int_or_node_name( pin_obj );
     float frequency = mp_obj_get_float( frequency_obj );
 
     // Convert GPIO node constants (131-138) to pin numbers (1-8)
@@ -2467,7 +2497,7 @@ static mp_obj_t jl_pwm_set_frequency_func( mp_obj_t pin_obj, mp_obj_t frequency_
 static MP_DEFINE_CONST_FUN_OBJ_2( jl_pwm_set_frequency_obj, jl_pwm_set_frequency_func );
 
 static mp_obj_t jl_pwm_stop_func( mp_obj_t pin_obj ) {
-    int gpio_pin = mp_obj_get_int( pin_obj );
+    int gpio_pin = int_or_node_name( pin_obj );
 
     // Convert GPIO node constants (131-138) to pin numbers (1-8)
     if ( gpio_pin >= 131 && gpio_pin <= 138 ) {
@@ -3606,8 +3636,8 @@ static MP_DEFINE_CONST_FUN_OBJ_0( jl_get_all_paths_obj, jl_get_all_paths_func );
 
 // get_path_between(node1, node2) - Returns path dict or None if not found
 static mp_obj_t jl_get_path_between_func( mp_obj_t node1_obj, mp_obj_t node2_obj ) {
-    int node1 = mp_obj_get_int( node1_obj );
-    int node2 = mp_obj_get_int( node2_obj );
+    int node1 = get_node_value( node1_obj );
+    int node2 = get_node_value( node2_obj );
     const char* path_str = jl_get_path_between( node1, node2 );
     
     if ( strlen( path_str ) == 0 ) {
